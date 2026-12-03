@@ -10,5 +10,5 @@
 Profile selection is env-driven (`BRAIN_PROFILE=cloud|edge`); routers/services
 gate on it. The cloud profile must stay thin — no user media, no inference.
 
-Phase-0 state: both dirs are placeholders; the profile split lands with the
-edge bootstrap workstream.
+`edge/` ships the mini-PC compose stack (see `edge/README.md`); `cloud/`
+carries the Railway env diff + service config reference.

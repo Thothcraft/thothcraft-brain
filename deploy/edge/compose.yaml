@@ -1,0 +1,184 @@
+# Thothcraft edge stack (BRAIN_PROFILE=edge) — TARGET_ARCHITECTURE §5.
+#
+# LAN exposure is intentionally narrow: brain :8080, mosquitto :1883,
+# syncthing :22000 (+ its GUI on localhost). Everything else stays on the
+# internal network. Optional services live behind compose profiles so the
+# default `docker compose up -d` only pulls the core set.
+#
+# Bring-up: deploy/edge/README.md. Secrets come from .env only (.env.example).
+
+name: thoth-edge
+
+services:
+  brain:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      BRAIN_PROFILE: edge
+      PORT: "8080"
+      DATABASE_URL: postgresql+psycopg2://thoth:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/thoth
+      DB_SSLMODE: disable
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY in .env}
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET in .env}
+      JWT_PRIVATE_KEY_PEM: ${JWT_PRIVATE_KEY_PEM:-}
+      EDGE_DATA_DIR: /data
+      EDGE_CLOUD_URL: ${EDGE_CLOUD_URL:-}
+      EDGE_TOKEN: ${EDGE_TOKEN:-}
+      EDGE_MDNS: ${EDGE_MDNS:-1}
+      MQTT_URL: mqtt://edge:${MQTT_PASSWORD:?set MQTT_PASSWORD in .env}@mosquitto:1883
+      LLM_BASE_URL: http://litellm:4000/v1
+      LLM_API_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
+      LLM_MODEL: local/chat
+      STT_BASE_URL: http://whisper:9000
+      TTS_BASE_URL: http://piper:10200
+      NTFY_URL: http://ntfy:80
+    ports:
+      - "8080:8080"          # LAN: app discovery + API
+    volumes:
+      - brain-data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mosquitto:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: thoth
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: thoth
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U thoth"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    ports:
+      - "1883:1883"          # LAN: Room1 + nodes publish here
+    volumes:
+      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto.passwd:/mosquitto/config/passwd:ro
+      - mqtt-data:/mosquitto/data
+
+  ollama:
+    image: ollama/ollama:0.12.6
+    restart: unless-stopped
+    volumes:
+      - ollama:/root/.ollama
+    # No host port — only litellm and brain reach it.
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-v1.79.1-stable
+    restart: unless-stopped
+    command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "1"]
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - ./litellm.yaml:/app/config.yaml:ro
+    depends_on:
+      - ollama
+
+  whisper:
+    image: fedirz/faster-whisper-server:1.2.0-cpu
+    restart: unless-stopped
+    environment:
+      WHISPER__MODEL: ${WHISPER_MODEL:-Systran/faster-whisper-base.en}
+    volumes:
+      - whisper-cache:/root/.cache/huggingface
+    # Silero VAD is built into the server image; diarization is optional
+    # (see README §models).
+
+  piper:
+    image: rhasspy/wyoming-piper:1.6.3
+    restart: unless-stopped
+    command: ["--voice", "${PIPER_VOICE:-en_US-lessac-medium}", "--uri", "tcp://0.0.0.0:10200"]
+    volumes:
+      - piper-data:/data
+
+  ntfy:
+    image: binwiederhier/ntfy:v2.14.0
+    restart: unless-stopped
+    command: ["serve"]
+    volumes:
+      - ntfy-cache:/var/cache/ntfy
+      - ntfy-data:/var/lib/ntfy
+    # Internal only — notifications leave the edge via the phone/watch
+    # gateway, not a WAN port.
+
+  syncthing:
+    image: syncthing/syncthing:2.0.12
+    restart: unless-stopped
+    ports:
+      - "22000:22000"        # LAN: sync protocol
+      - "22000:22000/udp"
+      - "127.0.0.1:8384:8384"  # GUI on localhost only
+    volumes:
+      - syncthing-data:/var/syncthing
+
+  searxng:
+    image: searxng/searxng:2025.10.20-a4f4f3a
+    restart: unless-stopped
+    environment:
+      SEARXNG_BASE_URL: http://localhost:8888/
+    volumes:
+      - searxng:/etc/searxng
+      - searxng-data:/var/cache/searxng
+    # Internal only — brain proxies search calls; nothing browses it directly.
+
+  # -- optional services (compose profiles) ---------------------------------
+
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:2025.11.3
+    profiles: ["ha"]
+    restart: unless-stopped
+    network_mode: host        # HA discovery needs the LAN, not the bridge
+    volumes:
+      - ha-config:/config
+
+  playwright:
+    image: mcr.microsoft.com/playwright/python:v1.56.0-noble
+    profiles: ["jobs"]
+    # Job container only — never a daemon, no inbound ports.
+    volumes:
+      - brain-data:/data
+    entrypoint: ["sleep", "infinity"]
+
+  restic:
+    image: restic/restic:0.18.0
+    profiles: ["backup"]
+    volumes:
+      - pg-data:/backup/pg:ro
+      - brain-data:/backup/brain:ro
+      - restic-repo:/repo
+    entrypoint: ["sleep", "infinity"]
+
+volumes:
+  pg-data:
+  brain-data:
+  mqtt-data:
+  ollama:
+  whisper-cache:
+  piper-data:
+  ntfy-cache:
+  ntfy-data:
+  syncthing-data:
+  searxng:
+  searxng-data:
+  ha-config:
+  restic-repo:

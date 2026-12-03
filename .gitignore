@@ -24,3 +24,6 @@ data/MNIST/
 
 __pycache__/
 *.pyc
+
+# iter-001 acceptance run artifacts
+coordination/iter-001/acceptance/results/
