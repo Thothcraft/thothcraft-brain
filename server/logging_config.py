@@ -33,13 +33,13 @@ LOGGING_CONFIG = {
             "class": "logging.StreamHandler",
             "level": "INFO",
             "formatter": "detailed",
-            "stream": sys.stdout
+            "stream": sys.stderr
         },
         "console_detailed": {
             "class": "logging.StreamHandler",
             "level": "DEBUG",
             "formatter": "detailed",
-            "stream": sys.stdout
+            "stream": sys.stderr
         },
         "file_debug": {
             "class": "logging.handlers.RotatingFileHandler",

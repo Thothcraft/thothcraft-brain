@@ -5,6 +5,7 @@ It includes the User model and database connection configuration.
 """
 
 import os
+import sys
 import json
 import time
 import logging
@@ -35,11 +36,11 @@ if not DATABASE_URL:
 try:
     from server.pro_config import pro_config
     DATABASE_URL = pro_config.get_database_url()
-    print(f"[DB] Using pooled Pro configuration (sslmode={pro_config.DATABASE_SSLMODE})")
+    print(f"[DB] Using pooled Pro configuration (sslmode={pro_config.DATABASE_SSLMODE})", file=sys.stderr)
 except (ImportError, ValueError) as e:
-    print(f"[DB] Pro Plan config not available, using standard configuration: {e}")
+    print(f"[DB] Pro Plan config not available, using standard configuration: {e}", file=sys.stderr)
 
-print("[DB] Database URL configured")
+print("[DB] Database URL configured", file=sys.stderr)
 
 # SQLAlchemy setup
 Base = declarative_base()
@@ -48,7 +49,7 @@ Base = declarative_base()
 try:
     from server.pro_config import pro_config
     engine_kwargs = pro_config.get_engine_kwargs()
-    print(f"[DB] Using Pro Plan engine settings: pool_size={engine_kwargs['pool_size']}, max_overflow={engine_kwargs['max_overflow']}")
+    print(f"[DB] Using Pro Plan engine settings: pool_size={engine_kwargs['pool_size']}, max_overflow={engine_kwargs['max_overflow']}", file=sys.stderr)
 except ImportError:
     # Fallback to manual configuration
     engine_kwargs = {
@@ -72,7 +73,7 @@ except ImportError:
             "options": "-c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000 -c tcp_keepalives_idle=15 -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3"
         }
     }
-    print(f"[DB] Using fallback engine settings")
+    print(f"[DB] Using fallback engine settings", file=sys.stderr)
 
 if DATABASE_URL.startswith("sqlite"):
     engine_kwargs = {"connect_args": {"check_same_thread": False}}

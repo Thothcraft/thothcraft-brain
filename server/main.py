@@ -33,7 +33,7 @@ except Exception as e:
         level=logging.INFO,
         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
         handlers=[
-            logging.StreamHandler(sys.stdout),
+            logging.StreamHandler(sys.stderr),
             logging.FileHandler('logs/basic.log')
         ]
     )
@@ -76,7 +76,7 @@ file_handler.setLevel(logging.DEBUG)
 file_handler.setFormatter(file_formatter)
 
 # Console handler for WARNING and above
-console_handler = logging.StreamHandler(sys.stdout)
+console_handler = logging.StreamHandler(sys.stderr)
 console_handler.setLevel(logging.INFO)
 console_handler.setFormatter(console_formatter)
 
@@ -115,7 +115,7 @@ file_handler.setFormatter(formatter)
 file_handler.addFilter(default_filter)
 
 # Configure console handler for the app logger
-console_handler = logging.StreamHandler(sys.stdout)
+console_handler = logging.StreamHandler(sys.stderr)
 console_handler.setLevel(logging.INFO)
 console_handler.setFormatter(console_formatter)
 console_handler.addFilter(default_filter)
