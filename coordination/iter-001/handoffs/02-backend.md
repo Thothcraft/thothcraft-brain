@@ -1,15 +1,16 @@
 # Handoff — Agent 2 (backend) progress
 
-**Status: PARTIAL** — whispy contract + omi-compat core + edge runtime
-landed on `agent/iter-001-backend`; IoT sense-node work and final lane
-sweep pending.
+**Status: SUBSTANTIAL** — whispy contract, omi-compat core, edge
+runtime + deploy stack, and the IoT sense-node lane all landed; final
+GREEN evidence sweep remains.
 
 ## Exact refs
 
 - Brain: worktree `team/wt-omi-absorb`, branch `agent/iter-001-backend`.
 - Whispy: worktree `team/wt-whispy-contract`, branch
   `agent/whispy-mqtt-contract`, commit `5d39180`.
-- IoT: branch `agent/iot-sense-node` planned (not started).
+- IoT: worktree `team/wt-iot-sense-node`, branch `agent/iot-sense-node`,
+  commit `aca439e7`.
 
 ## Landed
 
@@ -40,13 +41,33 @@ sweep pending.
   pytest tests/ -q`
 - Acceptance results artifacts gitignored (`acceptance/results/`).
 
+## IoT landed (`aca439e7`)
+
+`thoth/edge_bus.py` (paho pub, LWT-before-connect, 10k drop-oldest queue,
+≤10 Hz/subject rate limits, contract QoS map), `edge_client.py`,
+`edge_cmd.py` (actuate → `execute_actuator`, `cmd.ack.v1` with frozen
+`success|failure|error` vocabulary), `thoth pair` → `/v1/edge/register`
+→ `/etc/thoth/edge.json` 0600, `THOTH_PROFILE=sense` default in
+`first-boot.sh` + golden image, root `release.yml` (all in-tree assets),
+`bash -n` CI job. 27 new tests; room-node suite 249 pass / 2 env fails
+(pyfftw absent → SigProc=None, K-class).
+
+**Live check (plan check 1)**: local mosquitto anonymous + daemon →
+retained online, `occupancy.v1` envelopes, actuate noop success ack,
+unknown-action error ack, retained offline. Caught+fixed two real bugs:
+paho2 `on_connect` ReasonCode vs int, and bus-start ordering vs the
+edge-triggered first emit.
+
 ## Remaining
 
-- IoT repo: `edge_bus`/`edge_client`/cmd handler/`thoth pair`/sense
-  profile per `thothcraft-iot/docs/agent-plan.md` (acceptance lane is
-  live-env-blocked by design).
+- IOT-F1/F2/F11 acceptance is live-lane by design (needs `MQTT_URL` +
+  registered node); the local-broker smoke covers the same path — final
+  GREEN needs a real Room1 run.
 - `compose.yaml` image tags are best-known current; record digests into
   `release-candidate.json` when cut (MA-*).
 - mDNS inside compose advertises the container IP unless brain runs
   host-networked or an avahi reflector exists — documented in
   `deploy/edge/README.md` §discovery.
+- IOT-F2 broker-outage backfill relies on paho's QoS1 internal queue —
+  occupancy/actuator.status publish at QoS 1 per contract; durable
+  node-side replay remains the WS observation spool path.
