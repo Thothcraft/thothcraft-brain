@@ -1,0 +1,14 @@
+[Unit]
+Description=Thothcraft GPT-OSS 20B inference on llama.cpp Vulkan
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/thothcraft/inference.env
+UnsetEnvironment=THOTH_CODEX_TOKEN
+ExecStart=/usr/bin/env ${THOTH_LLAMA_SERVER} --model ${THOTH_CODEX_GGUF} --alias gpt-oss:20b --host 127.0.0.1 --port 18881 --ctx-size ${THOTH_CODEX_CONTEXT} --gpu-layers 99 --flash-attn on --parallel 1 --no-webui
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

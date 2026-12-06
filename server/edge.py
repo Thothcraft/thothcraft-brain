@@ -26,6 +26,7 @@ from server.init_db import initialize_database
 from server.local_media import read_screen_text, synthesize, transcribe_segments
 from server.v1 import router as v1
 from server.v1.app_compat import _local_owner, _now, _put, root_router
+from server.v1.edge_timeline import collect_forever, report_forever, router as timeline_router
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,13 @@ async def lifespan(_app):
                     db.commit()
                 os.environ["THOTH_LOCAL_OWNER_ID"] = str(local.userId)
             owner(db)
-    yield
+    workers = [asyncio.create_task(worker()) for worker in (collect_forever, report_forever)]
+    try:
+        yield
+    finally:
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
 
 
 app = FastAPI(title="Thothcraft Local Brain", lifespan=lifespan)
@@ -77,6 +84,7 @@ if desktop_origins:
     )
 app.include_router(v1, prefix="/v1")
 app.include_router(root_router)
+app.include_router(timeline_router)
 app.include_router(desktop_media)
 app.include_router(desktop_chat)
 app.include_router(devices, prefix="/api")

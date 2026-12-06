@@ -1,0 +1,16 @@
+[Unit]
+Description=Thothcraft local Codex runtime
+Wants=thothcraft-vulkan.service
+After=thothcraft-vulkan.service
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:%h/.local/node/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.config/thothcraft/inference.env
+ExecStart=/usr/bin/python3 ${THOTH_BRAIN_REPO}/deploy/edge/codex-runner.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target
