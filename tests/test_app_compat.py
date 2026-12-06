@@ -89,3 +89,24 @@ def test_activity_timeline_merges_devices(client):
     events = client.get('/v1/activity').json()['events']
     assert [e['label'] for e in events] == ['sitting', 'VS Code']
     assert {e['device'] for e in events} == {'desktop', 'watch'}
+
+
+def test_local_task_runs_only_for_enrolled_owner(client, monkeypatch):
+    from server.v1 import app_compat
+
+    monkeypatch.setenv('BRAIN_PROFILE', 'edge')
+    monkeypatch.setenv('THOTH_LOCAL_OWNER_ID', '1')
+    payload = {'prompt': 'Summarize the file', 'inputs': [{'name': 'note.txt', 'text': 'Notes'}]}
+
+    def complete(task):
+        assert task.inputs[0].text == 'Notes'
+        return {'filename': 'result.md', 'content': '# Notes', 'model': 'local'}
+
+    monkeypatch.setattr(app_compat, 'run_task', complete)
+    assert client.post('/v1/local-tasks/run', json=payload).json()['content'] == '# Notes'
+
+    client.state['uid'] = 2
+    assert client.post('/v1/local-tasks/run', json=payload).status_code == 404
+    client.state['uid'] = 1
+    monkeypatch.setenv('BRAIN_PROFILE', 'cloud')
+    assert client.post('/v1/local-tasks/run', json=payload).status_code == 404

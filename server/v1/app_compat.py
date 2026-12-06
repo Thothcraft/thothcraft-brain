@@ -21,7 +21,7 @@ import tempfile
 import threading
 import uuid
 import wave
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -35,6 +35,9 @@ from server import privacy
 from server.auth import get_current_user
 from server.db import Query as ChatRecord, User, get_db, get_db_session
 from server.inference_auth import inference_call
+
+from .local_activity import collect_activity
+from .local_tasks import LocalTaskRequest, local_completion, run_task
 
 logger = logging.getLogger(__name__)
 
@@ -185,7 +188,7 @@ async def post_activity(payload: Dict[str, Any] = Body(...),
             continue
         ev = {k: ev[k] for k in ("id", "ts", "device", "kind", "label", "detail", "duration_s") if k in ev}
         ev.setdefault("ts", _now())
-        ev["kind"] = ev.get("kind") if ev.get("kind") in ("physical", "digital") else "digital"
+        ev["kind"] = ev.get("kind") if ev.get("kind") in ("physical", "digital", "audio", "wireless") else "digital"
         _put(db, user, "activity", ev)
         stored += 1
     return {"status": "ok", "stored": stored}
@@ -195,7 +198,42 @@ async def post_activity(payload: Dict[str, Any] = Body(...),
 async def get_activity(limit: int = Query(200, ge=1, le=1000),
                        user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     events = _list(db, user, "activity", limit, 0)
-    return {"events": sorted(events, key=lambda e: str(e.get("ts", "")), reverse=True)}
+    for conversation in _list(db, user, "conversation", limit, 0):
+        if conversation.get("source") != "device_sync" or conversation.get("discarded"):
+            continue
+        if conversation.get("started_at"):
+            events.append({
+                "id": f"audio:{conversation['id']}",
+                "ts": conversation["started_at"],
+                "kind": "audio",
+                "device": "recording",
+                "label": (conversation.get("structured") or {}).get("title") or "Recording",
+            })
+    sources = {}
+    if _local_owner(user):
+        start = datetime.now(timezone.utc) - timedelta(hours=24)
+        collected, sources = await collect_activity(start)
+        events.extend(collected)
+
+    def event_time(event):
+        try:
+            return datetime.fromisoformat(str(event.get("ts", "")).replace("Z", "+00:00")).timestamp()
+        except (ValueError, OverflowError):
+            return 0
+
+    events.sort(key=event_time, reverse=True)
+    return {"events": events[:limit], "sources": sources}
+
+
+def _local_owner(user: User) -> bool:
+    return os.getenv("BRAIN_PROFILE") != "cloud" and os.getenv("THOTH_LOCAL_OWNER_ID") == str(user.userId)
+
+
+@router.post("/local-tasks/run")
+async def run_local_task(task: LocalTaskRequest, user: User = Depends(get_current_user)):
+    if not _local_owner(user):
+        raise HTTPException(404, "Local tasks are unavailable for this account")
+    return await asyncio.to_thread(run_task, task)
 
 
 # -- memories (v3 namespace) -----------------------------------------------------
@@ -504,30 +542,41 @@ async def post_chat_message(request: Request,
         raise HTTPException(422, "text required")
     session = request.query_params.get("chat_session_id") or "main"
 
-    messages: List[Dict[str, Any]] = [{"role": "system", "content": _SYSTEM_PROMPT}]
+    local = _local_owner(user)
+    system_prompt = (
+        "You are the Thothcraft assistant. Answer concisely in Markdown. "
+        "Use provided context as evidence for device and activity claims. "
+        "Say when evidence is missing or stale."
+        if local else _SYSTEM_PROMPT
+    )
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     try:
         ctx = _chat_context(db, user.userId, user,
                             cfg=_load_config(db, user.userId))
         if ctx:
             messages.append({"role": "user", "content": "[context bundle]\n"
-                             + json.dumps(ctx, default=str)[:60_000]})
+                             + json.dumps(ctx, default=str)[:4_000 if local else 60_000]})
             messages.append({"role": "assistant",
                              "content": "Understood — I will answer only from "
                                         "that bundle plus what you send."})
     except Exception:
         logger.exception("v2/messages context build failed for user %s", user.userId)
-    for r in _chat_rows(db, user.userId, session, 6):
+    history_chars = 500 if local else _MAX_HISTORY_CHARS
+    for r in _chat_rows(db, user.userId, session, 2 if local else 6):
         if r.query_text:
-            messages.append({"role": "user", "content": r.query_text[:_MAX_HISTORY_CHARS]})
+            messages.append({"role": "user", "content": r.query_text[:history_chars]})
         if r.response:
-            messages.append({"role": "assistant", "content": r.response[:_MAX_HISTORY_CHARS]})
+            messages.append({"role": "assistant", "content": r.response[:history_chars]})
     messages.append({"role": "user", "content": text})
 
     try:
-        with inference_call(db, user, kind="chat_query") as meter:
-            parsed = await asyncio.to_thread(
-                _openai_answer, messages, tier="standard", usage_out=meter)
-        answer = parsed.get("answer") or ""
+        if local:
+            _, answer = await asyncio.to_thread(local_completion, messages)
+        else:
+            with inference_call(db, user, kind="chat_query") as meter:
+                parsed = await asyncio.to_thread(
+                    _openai_answer, messages, tier="standard", usage_out=meter)
+            answer = parsed.get("answer") or ""
     except HTTPException as exc:
         if exc.status_code == 402:
             return Response(content="error:402:Monthly chat allowance reached.\n\n",
