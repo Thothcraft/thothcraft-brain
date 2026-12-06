@@ -1,0 +1,14 @@
+[Unit]
+Description=Thothcraft Edge Brain reverse SSH tunnel for macOS collection
+
+[Service]
+Environment=THOTH_EDGE_PORT=18000
+Environment=THOTH_MAC_LISTEN_PORT=18104
+EnvironmentFile=%h/.config/thothcraft/mac-bridge.env
+ExecStart=/usr/bin/ssh -F /dev/null -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -R 127.0.0.1:${THOTH_MAC_LISTEN_PORT}:127.0.0.1:${THOTH_EDGE_PORT} ${THOTH_MAC_TARGET}
+Restart=always
+RestartSec=10s
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

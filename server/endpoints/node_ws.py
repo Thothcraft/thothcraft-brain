@@ -315,6 +315,7 @@ def ingest_observation_batch(db: Session, user_id: int,
     # apply_state runs its own transaction and must not interleave with
     # the per-item savepoints below.
     state_items: list = []
+    evidence_rows = []
     for raw in items[:_OBSERVATION_BATCH_MAX]:
         if not isinstance(raw, dict):
             rejected += 1
@@ -382,6 +383,7 @@ def ingest_observation_batch(db: Session, user_id: int,
                 db.add(row)
                 db.flush()
             stored += 1
+            evidence_rows.append(row)
         except IntegrityError:
             deduped += 1
         except Exception:
@@ -390,6 +392,10 @@ def ingest_observation_batch(db: Session, user_id: int,
             rejected += 1
             logger.debug("[node-ws] observation row rejected: %r", raw,
                          exc_info=True)
+    if os.getenv("BRAIN_PROFILE") == "edge" and evidence_rows:
+        from server.v1.edge_timeline import record_node_evidence
+
+        record_node_evidence(db, user_id, evidence_rows)
     db.commit()
     for value, ts in state_items:
         _apply_node_state(db, user_id, value, ts)

@@ -53,3 +53,96 @@ local API smoke tests; the desktop sign-in screen uses Google.
 - ActivityWatch and Kismet run on the host or another trusted collector. Set
   their URLs to addresses reachable by the Brain container. A collector bound
   solely to host loopback is unreachable via the default Docker host gateway.
+
+## Local Codex for timeline reports and chat
+
+The Codex runner uses a separate fresh Codex home, an isolated working
+directory, and an explicit loopback model endpoint. Codex keeps its app-server
+process between turns. Report and chat requests use ephemeral threads and run
+with read-only permissions. The local Responses adapter removes tool
+definitions from the model request, including Codex built-ins. The runner
+gives interactive requests priority
+over reports and cancels in-flight reports when interactive work arrives.
+
+Install the host units from this directory and prepare
+`~/.config/thothcraft/inference.env` from `inference.env.example`. Use the
+Vulkan `llama-server` build and existing GPT-OSS-20B MXFP4 GGUF from
+`BENCHMARKS.md`. Set `THOTH_CODEX_BIND` to the address resolved by Compose's
+`host.docker.internal` entry on this machine. Set `THOTH_CODEX_URL` to
+`http://host.docker.internal:18882` and copy the same runner token to
+Compose's `.env`. The runner is intended for the private host bridge.
+Keep the model endpoints bound to loopback.
+
+```sh
+install -d -m 700 ~/.config/thothcraft
+install -m 600 inference.env.example ~/.config/thothcraft/inference.env
+# Fill in the paths, bind address, and random token in inference.env.
+install -d ~/.config/systemd/user
+install -m 644 thothcraft-{codex,vulkan,ollama}.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now thothcraft-codex.service thothcraft-ollama.service
+docker compose up -d --build brain
+```
+
+Ollama runs as a standby and loads the model on demand. With both backends
+configured, the runner checks host memory before trying Ollama to avoid loading
+two copies under memory pressure. `THOTH_CODEX_FALLBACK_MIN_AVAILABLE_MB`
+controls the headroom requirement. For a planned switch to Ollama alone, stop
+the Vulkan unit and set `THOTH_CODEX_NATIVE_URL=` in the runner environment.
+Where the user
+manager needs to start before login, enable lingering for the service account.
+The previous Compose llama.cpp endpoint is still used by legacy clients.
+
+## Timeline ingestion and verification
+
+Edge creates the minute, observation, and report tables on startup. Existing
+local activity and device-sync recordings from the last 24 hours are projected
+into the timeline during startup. The collector loop records system health and
+polls configured ActivityWatch, Kismet, and Room1 sources every 15 seconds.
+Registered Room1 nodes that use the Edge WebSocket feed contribute observations
+through the existing authenticated node channel and its replay protocol.
+
+Give explicitly authorized headless collectors the dedicated write-only
+`THOTH_TIMELINE_INGEST_KEY`. They send batches to
+`POST /v1/local/timeline/observations` using `X-Timeline-Key` over HTTPS or
+a local tunnel. Each observation requires a stable identifier, an ISO timestamp
+with an offset, a device, a modality, and a label. Sender IDs are scoped by
+device and owner. The response reports how many observations were stored and
+how many were duplicates. Regular users read live or historical ranges at
+`GET /v1/local/timeline?minutes=60` and can supply an exclusive UTC `end`.
+
+On a separate local Compose project with key-based test sign-in, run
+`python3 scripts/check_edge_timeline.py http://127.0.0.1:18093 /path/to/isolated.env --codex`
+from the Brain repository. This writes a synthetic late observation, verifies
+selected-minute chat, and waits for the associated structured report. Use a
+disposable database because the test writes evidence and a chat turn.
+
+### Room node local prediction collection
+
+Set `THOTH_ROOM_NODE_URL` and `THOTH_ROOM_NODE_TOKEN` to pull recent
+predictions from a commissioned room node through its authenticated local API.
+Use HTTPS or forwarding that terminates at the Brain network namespace's
+loopback address. The timeline preserves each prediction's timestamp, device,
+model identity, and confidence. Prefer the node's existing authenticated
+observation channel when it already terminates at the local Brain.
+
+### macOS collector over SSH
+
+When Edge Brain is loopback-only, install the optional reverse bridge under the
+Edge service account. Confirm key-based SSH access and pin the Mac's SSH host
+key first.
+
+```sh
+install -d -m 700 ~/.config/thothcraft
+install -m 600 mac-bridge.env.example ~/.config/thothcraft/mac-bridge.env
+# Set THOTH_MAC_TARGET to the authorized Mac account and address.
+install -d ~/.config/systemd/user
+install -m 644 thothcraft-mac-bridge.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now thothcraft-mac-bridge.service
+```
+
+Configure the macOS collector with `http://127.0.0.1:18104` and the dedicated
+`THOTH_TIMELINE_INGEST_KEY` through a private configuration file on the Mac.
+The LaunchAgent samples the foreground application once per minute and queues
+observations locally when the SSH bridge reconnects or Edge Brain is down.

@@ -2,10 +2,11 @@
 
 import asyncio
 import json
+import math
 import os
 from collections import Counter
 from datetime import datetime, timezone
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -71,10 +72,58 @@ def kismet(base, start, token):
     ]
 
 
+def room_predictions(base, start, token):
+    """Backfill bounded model evidence from an explicitly configured room node."""
+    endpoint = urlsplit(base)
+    if not token or endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
+        raise ValueError("Configure a room node endpoint and its local API token")
+    if endpoint.scheme != "https" and (
+        endpoint.scheme != "http" or endpoint.hostname not in {"localhost", "127.0.0.1", "::1"}
+    ):
+        raise ValueError("Use HTTPS or a local forwarding tunnel for the room node")
+    response = _json(
+        f"{base.rstrip('/')}/api/v1/predictions?limit=100",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    if not isinstance(response, dict) or not isinstance(response.get("predictions"), list):
+        raise ValueError("Room node returned an invalid prediction collection")
+    events = []
+    earliest = start.timestamp()
+    latest = datetime.now(timezone.utc).timestamp() + 60
+    for row in response["predictions"]:
+        if not isinstance(row, dict):
+            continue
+        stamp = row.get("timestamp")
+        ident = row.get("id")
+        device = row.get("device_id")
+        label = row.get("label")
+        if not isinstance(stamp, (int, float)) or not earliest <= stamp <= latest:
+            continue
+        if not all(isinstance(v, str) and v.strip() for v in (ident, device, label)):
+            continue
+        task = row.get("task")
+        source = row.get("runtime_model_id")
+        confidence = row.get("confidence")
+        events.append({
+            "id": f"room-prediction:{ident}"[:255],
+            "ts": datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
+            "kind": "occupancy" if task in ("occupancy", "person_presence") else "physical",
+            "device": device[:255],
+            "label": label[:500],
+            "source_id": source[:255] if isinstance(source, str) else None,
+            "confidence": confidence if (
+                isinstance(confidence, (int, float)) and math.isfinite(confidence)
+                and 0 <= confidence <= 1
+            ) else None,
+        })
+    return events
+
+
 async def collect_activity(start):
     sources = {
         "ActivityWatch": ("THOTH_ACTIVITYWATCH_URL", activitywatch, ()),
         "Kismet": ("THOTH_KISMET_URL", kismet, (os.getenv("THOTH_KISMET_TOKEN"),)),
+        "Room node": ("THOTH_ROOM_NODE_URL", room_predictions, (os.getenv("THOTH_ROOM_NODE_TOKEN"),)),
     }
 
     async def collect(name, spec):
@@ -84,7 +133,7 @@ async def collect_activity(start):
             return name, "not_configured", []
         try:
             return name, "ok", await asyncio.to_thread(handler, base, start, *args)
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
             return name, "unavailable", []
 
     results = await asyncio.gather(*(collect(name, spec) for name, spec in sources.items()))
