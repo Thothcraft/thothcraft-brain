@@ -1,0 +1,210 @@
+"""Local Brain entrypoint for persistent desktop, phone, and fleet APIs."""
+
+import asyncio
+import hmac
+import logging
+import os
+import uuid
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from server.auth import create_access_token, get_current_user
+from server.db import Base, SessionLocal, User, engine, get_db
+from server.desktop_media import router as desktop_media
+from server.desktop_chat import router as desktop_chat
+from server.endpoints.device_endpoints import router as devices
+from server.endpoints.file_endpoints import router as files
+from server.init_db import initialize_database
+from server.local_media import read_screen_text, synthesize, transcribe_segments
+from server.v1 import router as v1
+from server.v1.app_compat import _local_owner, _now, _put, root_router
+
+logger = logging.getLogger(__name__)
+
+
+def owner(db: Session) -> User:
+    account_id = os.getenv("THOTH_LOCAL_OWNER_ID")
+    account = db.get(User, int(account_id)) if account_id and account_id.isdecimal() else None
+    if account is None:
+        raise HTTPException(503, "Local owner is not enrolled")
+    return account
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    if os.getenv("BRAIN_PROFILE") != "edge":
+        raise RuntimeError("The local Brain requires BRAIN_PROFILE=edge")
+    firebase_uid = os.getenv("THOTH_LOCAL_OWNER_FIREBASE_UID")
+    if firebase_uid and not os.getenv("FIREBASE_PROJECT_ID", "").strip():
+        raise RuntimeError("Set FIREBASE_PROJECT_ID for the configured Firebase owner")
+    key = os.getenv("THOTH_EDGE_ACCESS_KEY", "")
+    if key and len(key) < 32:
+        raise RuntimeError("THOTH_EDGE_ACCESS_KEY must contain at least 32 characters")
+    # Edge rows still reference local identity, fleet and audit tables.
+    Base.metadata.create_all(engine)
+    if not initialize_database():
+        raise RuntimeError("Local Brain database initialization failed")
+    if not firebase_uid and key:
+        with SessionLocal() as db:
+            if not os.getenv("THOTH_LOCAL_OWNER_ID"):
+                local = db.query(User).filter_by(username="local-owner").first()
+                if local is None:
+                    local = User(username="local-owner", role=0, plan="free")
+                    db.add(local)
+                    db.commit()
+                os.environ["THOTH_LOCAL_OWNER_ID"] = str(local.userId)
+            owner(db)
+    yield
+
+
+app = FastAPI(title="Thothcraft Local Brain", lifespan=lifespan)
+desktop_origins = [origin.strip() for origin in os.getenv("THOTH_DESKTOP_ORIGINS", "").split(",") if origin.strip()]
+if desktop_origins:
+    if "*" in desktop_origins:
+        raise RuntimeError("Configure exact desktop browser origins")
+    app.add_middleware(
+        CORSMiddleware, allow_origins=desktop_origins,
+        allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["*"],
+    )
+app.include_router(v1, prefix="/v1")
+app.include_router(root_router)
+app.include_router(desktop_media)
+app.include_router(desktop_chat)
+app.include_router(devices, prefix="/api")
+app.include_router(files, prefix="/api")
+
+
+@app.api_route("/v1/health", methods=["GET", "HEAD"])
+def health(db: Session = Depends(get_db)):
+    db.execute(text("SELECT 1"))
+    return {"status": "ok", "profile": "edge"}
+
+
+class SessionRequest(BaseModel):
+    secret: str = Field(max_length=256)
+
+
+@app.post("/v1/edge/session")
+def session(request: SessionRequest, response: Response, db: Session = Depends(get_db)):
+    expected = os.getenv("THOTH_EDGE_ACCESS_KEY")
+    if not expected or os.getenv("FIREBASE_PROJECT_ID"):
+        raise HTTPException(404, "Local key sign-in is disabled")
+    if not hmac.compare_digest(expected.encode(), request.secret.encode()):
+        raise HTTPException(401, "Invalid local access key")
+    account = owner(db)
+    response.headers["Cache-Control"] = "no-store"
+    token = create_access_token({"sub": str(account.userId)}, expires_delta=timedelta(hours=12))
+    return {"access_token": token, "token_type": "bearer"}
+
+
+def local_owner(user: User = Depends(get_current_user)) -> User:
+    if not _local_owner(user):
+        raise HTTPException(404, "Local capture is unavailable for this account")
+    return user
+
+
+@app.get("/v1/edge/account")
+def edge_account(user: User = Depends(local_owner)):
+    return {"username": user.username, "email": user.email}
+
+
+async def bounded_body(request: Request, limit: int) -> bytes:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > limit:
+            raise HTTPException(413, "Capture exceeds the size limit")
+        body.extend(chunk)
+    if not body:
+        raise HTTPException(400, "Capture is empty")
+    return bytes(body)
+
+
+@app.post("/v1/edge/transcribe")
+async def transcribe(
+    request: Request, user: User = Depends(local_owner), db: Session = Depends(get_db)
+):
+    body = await bounded_body(request, 8 * 1024 * 1024)
+    try:
+        processed = await asyncio.to_thread(transcribe_segments, body, maximum_seconds=60)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Local transcription failed")
+        raise HTTPException(422, "Could not transcribe this capture") from None
+    segments = [
+        {
+            "id": str(uuid.uuid4()), "text": segment.text.strip(), "start": segment.start,
+            "end": segment.end, "speaker": "SPEAKER_00", "is_user": False,
+            "speech_profile_processed": False,
+        }
+        for segment in processed
+    ]
+    content = " ".join(segment["text"] for segment in segments)
+    if not content:
+        return {"text": "", "conversation_id": None}
+    stamp = _now()
+    conversation = _put(db, user, "conversation", {
+        "source": "device_sync", "started_at": stamp, "finished_at": stamp, "status": "completed",
+        "transcript_segments": segments, "structured": {
+            "title": "Desktop recording", "overview": " ".join(segment.get("text", "") for segment in segments)[:400],
+            "category": "other", "emoji": "", "action_items": [], "events": [],
+        },
+    })
+    return {"text": content, "conversation_id": conversation["id"]}
+
+
+class SpeechRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4_000)
+
+
+@app.post("/v1/edge/speak")
+def speak(request: SpeechRequest, _user: User = Depends(local_owner)):
+    return Response(synthesize(request.text), media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/edge/screenshots", status_code=201)
+async def screenshot(request: Request, user: User = Depends(local_owner), db: Session = Depends(get_db)):
+    image = await bounded_body(request, 8 * 1024 * 1024)
+    if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise HTTPException(415, "Choose a PNG screenshot")
+    capture_id = str(uuid.uuid4())
+    directory = Path(os.getenv("THOTH_CAPTURE_DIR", "/data/captures")) / str(user.userId)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory / f"{capture_id}.png"
+    with path.open("xb") as stream:
+        stream.write(image)
+    try:
+        _put(db, user, "activity", {
+            "id": capture_id, "ts": _now(), "kind": "digital", "device": "desktop", "label": "Screenshot saved",
+        })
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return {"id": capture_id}
+
+
+@app.get("/v1/edge/screenshots/{capture_id}")
+def read_screenshot(capture_id: uuid.UUID, user: User = Depends(local_owner)):
+    root = Path(os.getenv("THOTH_CAPTURE_DIR", "/data/captures"))
+    path = root / str(user.userId) / f"{capture_id}.png"
+    if not path.is_file():
+        raise HTTPException(404, "Capture not found")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/v1/edge/screen/ocr")
+async def screen_ocr(request: Request, _user: User = Depends(local_owner)):
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
+    if content_type not in {"image/png", "image/jpeg"}:
+        raise HTTPException(415, "Send a PNG or JPEG screenshot")
+    image = await bounded_body(request, 8 * 1024 * 1024)
+    return {"text": await asyncio.to_thread(read_screen_text, image)}

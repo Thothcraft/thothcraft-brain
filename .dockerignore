@@ -63,3 +63,8 @@ data/
 # Temporary files
 tmp/
 temp/
+
+# Local deployment settings and model weights
+**/.env
+**/.env.*
+deploy/edge/models/

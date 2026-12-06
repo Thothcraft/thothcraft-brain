@@ -1,0 +1,10 @@
+FROM python:3.12-slim AS archive
+ADD --checksum=sha256:f5bdd1bd1d7eec4619564063e03dbfb6ed454bc504bd6f93d1ba49d69504c648 https://github.com/ggml-org/llama.cpp/releases/download/b13023/llama-b13023-bin-ubuntu-x64.tar.gz /tmp/llama.tgz
+RUN mkdir /opt/llama && tar -xzf /tmp/llama.tgz --strip-components=1 -C /opt/llama
+
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=archive /opt/llama /opt/llama
+USER 10001
+ENTRYPOINT ["/opt/llama/llama-server"]

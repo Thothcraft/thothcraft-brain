@@ -3,7 +3,7 @@
 import json
 import os
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
@@ -59,7 +59,7 @@ def local_completion(messages: list[dict]) -> tuple[str, str]:
         headers={"Content-Type": "application/json"},
     )
     try:
-        with build_opener(_NoRedirect()).open(request, timeout=110) as response:
+        with build_opener(ProxyHandler({}), _NoRedirect()).open(request, timeout=110) as response:
             result = json.loads(response.read(2 * 1024 * 1024))
         content = result["choices"][0]["message"]["content"]
         if not isinstance(content, str) or not content.strip():

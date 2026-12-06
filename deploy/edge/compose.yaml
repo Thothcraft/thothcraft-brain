@@ -1,0 +1,83 @@
+name: thothcraft-local
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: thothcraft
+      POSTGRES_USER: thothcraft
+      POSTGRES_PASSWORD: ${THOTH_DB_PASSWORD:?Set THOTH_DB_PASSWORD in .env}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "thothcraft", "-d", "thothcraft"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  brain:
+    build:
+      context: ../..
+      dockerfile: deploy/edge/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${THOTH_BIND_IP:-127.0.0.1}:${THOTH_EDGE_PORT:-18000}:8000"
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    environment:
+      BRAIN_PROFILE: edge
+      ENVIRONMENT: production
+      SECRET_KEY: ${THOTH_SIGNING_KEY:?Set THOTH_SIGNING_KEY in .env}
+      DATABASE_URL: postgresql+psycopg://thothcraft:${THOTH_DB_PASSWORD:?Set THOTH_DB_PASSWORD in .env}@db:5432/thothcraft
+      DB_SSLMODE: disable
+      THOTH_DESKTOP_ORIGINS: ${THOTH_DESKTOP_ORIGINS:-http://localhost:5179,http://127.0.0.1:5179}
+      THOTH_EDGE_ACCESS_KEY: ${THOTH_EDGE_ACCESS_KEY:-}
+      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-}
+      THOTH_LOCAL_OWNER_FIREBASE_UID: ${THOTH_LOCAL_OWNER_FIREBASE_UID:-}
+      THOTH_LOCAL_OWNER_ID: ${THOTH_LOCAL_OWNER_ID:-}
+      THOTH_LOCAL_MODEL: local
+      THOTH_LOCAL_LLM_URL: http://127.0.0.1:18881/v1
+      THOTH_WHISPER_MODEL: /models/whisper
+      THOTH_CAPTURE_DIR: /data/captures
+      THOTH_ACTIVITYWATCH_URL: ${THOTH_ACTIVITYWATCH_URL:-}
+      THOTH_KISMET_URL: ${THOTH_KISMET_URL:-}
+      THOTH_KISMET_TOKEN: ${THOTH_KISMET_TOKEN:-}
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - data:/data
+      - type: bind
+        source: ${THOTH_MODELS_DIR:-./models}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/health', timeout=2)"]
+      interval: 15s
+      timeout: 4s
+      start_period: 30s
+      retries: 5
+  llm:
+    platform: linux/amd64
+    build:
+      context: ../..
+      dockerfile: deploy/edge/Dockerfile.llm
+    restart: unless-stopped
+    network_mode: service:brain
+    depends_on:
+      brain:
+        condition: service_started
+        restart: true
+    command: ["--model", "/models/${THOTH_GGUF:-assistant.gguf}", "--alias", "local", "--host", "127.0.0.1", "--port", "18881", "--ctx-size", "${THOTH_LLM_CONTEXT:-8192}", "--parallel", "1", "--no-webui"]
+    volumes:
+      - type: bind
+        source: ${THOTH_MODELS_DIR:-./models}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+volumes:
+  database:
+  data:

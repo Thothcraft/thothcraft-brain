@@ -5,10 +5,9 @@
 | Profile | Where | Scope |
 |---|---|---|
 | `cloud/` | Railway | Google-only auth, accounts, subscriptions, device registry, off-LAN relay (edge↔apps WSS tunnel), thin Postgres |
-| `edge/` | mini PC (Docker Compose) | Everything with data gravity: Postgres+pgvector, MQTT, LLM (LiteLLM→Ollama/Anthropic), faster-whisper, Piper, occupancy fusion, files/vault, ntfy, Home Assistant, Playwright, SearXNG, hosted web apps |
+| [`edge/`](edge/README.md) | mini PC (Docker Compose) | Local API, Postgres, llama.cpp, faster-whisper, eSpeak NG, desktop capture, and fleet records |
 
 Profile selection is env-driven (`BRAIN_PROFILE=cloud|edge`); routers/services
 gate on it. The cloud profile must stay thin — no user media, no inference.
 
-Phase-0 state: both dirs are placeholders; the profile split lands with the
-edge bootstrap workstream.
+The edge Compose project and Railway configuration can be deployed independently.

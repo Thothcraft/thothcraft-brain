@@ -786,6 +786,10 @@ def _openai_answer(messages: List[Dict[str, Any]], *,
 
 
 def _openai_transcribe(filename: str, data: bytes, mime: str) -> str:
+    if os.getenv("BRAIN_PROFILE") == "edge":
+        from server.local_media import transcribe_segments
+
+        return " ".join(segment.text.strip() for segment in transcribe_segments(data))
     try:
         from openai import OpenAI
     except ImportError:

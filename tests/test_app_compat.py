@@ -110,3 +110,26 @@ def test_local_task_runs_only_for_enrolled_owner(client, monkeypatch):
     client.state['uid'] = 1
     monkeypatch.setenv('BRAIN_PROFILE', 'cloud')
     assert client.post('/v1/local-tasks/run', json=payload).status_code == 404
+
+
+def test_local_chat_attachment_is_owned_and_used_by_ask(client, monkeypatch):
+    from server.v1 import app_compat
+
+    monkeypatch.setenv("BRAIN_PROFILE", "edge")
+    monkeypatch.setenv("THOTH_LOCAL_OWNER_ID", "1")
+    response = client.post("/v2/files", files={"files": ("inventory.txt", b"Seven blue mugs", "text/plain")})
+    assert response.status_code == 200
+    file_id = response.json()[0]["id"]
+    assert "text" not in response.json()[0]
+
+    def complete(messages):
+        assert any("Seven blue mugs" in message["content"] for message in messages)
+        return "local", "Seven"
+
+    monkeypatch.setattr(app_compat, "local_completion", complete)
+    answer = client.post("/v2/messages", json={"text": "What does this say?", "file_ids": [file_id]})
+    assert answer.status_code == 200
+    assert answer.text.startswith("done:")
+
+    client.state["uid"] = 2
+    assert client.post("/v2/files", files={"files": ("private.txt", b"private", "text/plain")}).status_code == 404

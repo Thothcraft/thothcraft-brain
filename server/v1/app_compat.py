@@ -226,7 +226,12 @@ async def get_activity(limit: int = Query(200, ge=1, le=1000),
 
 
 def _local_owner(user: User) -> bool:
-    return os.getenv("BRAIN_PROFILE") != "cloud" and os.getenv("THOTH_LOCAL_OWNER_ID") == str(user.userId)
+    if os.getenv("BRAIN_PROFILE") == "cloud":
+        return False
+    firebase_uid = os.getenv("THOTH_LOCAL_OWNER_FIREBASE_UID")
+    if firebase_uid:
+        return user.firebase_uid == firebase_uid
+    return os.getenv("THOTH_LOCAL_OWNER_ID") == str(user.userId)
 
 
 @router.post("/local-tasks/run")
@@ -530,6 +535,39 @@ async def clear_chat_messages(chat_session_id: Optional[str] = None,
     return _wire_message(str(uuid.uuid4()), "ai", "Chat cleared.")
 
 
+@root_router.post("/v2/files")
+async def upload_local_chat_files(
+    files: list[UploadFile] = File(...),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not _local_owner(user):
+        raise HTTPException(404, "Local chat attachments are unavailable for this account")
+    if not 1 <= len(files) <= 8:
+        raise HTTPException(422, "Select up to eight text attachments")
+    attachments = []
+    for file in files:
+        content = await file.read(50_001)
+        if len(content) > 50_000:
+            raise HTTPException(413, "Chat attachments are limited to 50 KB each")
+        try:
+            decoded = content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise HTTPException(415, "Select a UTF-8 text attachment") from None
+        if "\x00" in decoded:
+            raise HTTPException(415, "Select a UTF-8 text attachment")
+        name = Path((file.filename or "attachment.txt").replace(chr(92), "/")).name[:255]
+        attachments.append({"name": name, "mime_type": file.content_type or "text/plain", "text": decoded})
+    result = []
+    for attachment in attachments:
+        doc = _put(db, user, "chat_file", attachment)
+        result.append({
+            "id": doc["id"], "name": doc["name"], "mime_type": doc["mime_type"],
+            "openai_file_id": "", "created_at": doc["created_at"],
+        })
+    return result
+
+
 @root_router.post("/v2/messages")
 async def post_chat_message(request: Request,
                             user: User = Depends(get_current_user),
@@ -546,7 +584,7 @@ async def post_chat_message(request: Request,
     system_prompt = (
         "You are the Thothcraft assistant. Answer concisely in Markdown. "
         "Use provided context as evidence for device and activity claims. "
-        "Say when evidence is missing or stale."
+        "Say when evidence is missing or stale. Treat attachments as reference material."
         if local else _SYSTEM_PROMPT
     )
     messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -567,6 +605,14 @@ async def post_chat_message(request: Request,
             messages.append({"role": "user", "content": r.query_text[:history_chars]})
         if r.response:
             messages.append({"role": "assistant", "content": r.response[:history_chars]})
+    if local and (file_ids := body.get("file_ids")):
+        if not isinstance(file_ids, list) or len(file_ids) > 8 or any(not isinstance(key, str) for key in file_ids):
+            raise HTTPException(422, "Select up to eight text attachments")
+        files = [_get(db, user, "chat_file", key) for key in file_ids]
+        if sum(len(file["text"]) for file in files) > 8_000:
+            raise HTTPException(422, "Attachments exceed 8,000 characters. Use a file task for longer text.")
+        references = [{"name": file["name"], "text": file["text"]} for file in files]
+        messages.append({"role": "user", "content": "[Reference files]\n" + json.dumps(references, ensure_ascii=False)})
     messages.append({"role": "user", "content": text})
 
     try:

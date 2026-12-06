@@ -1,0 +1,89 @@
+"""CPU-only speech processing for the local Brain."""
+
+import io
+import os
+import subprocess
+import threading
+from functools import lru_cache
+from pathlib import Path
+
+from fastapi import HTTPException
+
+speech_slot = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def speech_model():
+    from faster_whisper import WhisperModel
+
+    path = Path(os.getenv("THOTH_WHISPER_MODEL", "/models/whisper"))
+    if not (path / "model.bin").is_file():
+        raise HTTPException(503, "Install a local faster-whisper model")
+    return WhisperModel(str(path), device="cpu", compute_type="int8", local_files_only=True)
+
+
+def transcribe_segments(audio: bytes, *, maximum_seconds: int | None = None):
+    import numpy as np
+
+    # Pass a 16 kHz waveform to faster-whisper. This keeps audio decoding on the
+    # same FFmpeg path as the desktop media routes, independent of PyAV's API.
+    try:
+        decoded = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+             "-vn", "-t", str(maximum_seconds or 600), "-ac", "1", "-ar", "16000",
+             "-f", "f32le", "pipe:1"],
+            input=audio, capture_output=True, check=True, timeout=30,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise HTTPException(422, "Could not decode audio") from None
+    if not decoded:
+        return []
+    with speech_slot:
+        waveform = np.frombuffer(decoded, dtype="<f4")
+        segments, _ = speech_model().transcribe(waveform, vad_filter=True)
+        return [segment for segment in segments if segment.text.strip()]
+
+
+def synthesize(text: str) -> bytes:
+    try:
+        result = subprocess.run(
+            ["espeak-ng", "--stdout", "--stdin"], input=text.encode(),
+            capture_output=True, check=True, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise HTTPException(503, "Local speech synthesis is unavailable") from None
+    return result.stdout
+
+
+def synthesize_mp3(text: str) -> bytes:
+    wav = synthesize(text)
+    try:
+        return subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+             "-f", "mp3", "pipe:1"],
+            input=wav, capture_output=True, check=True, timeout=20,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise HTTPException(503, "Local MP3 encoding is unavailable") from None
+
+
+def read_screen_text(image: bytes) -> str:
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with Image.open(io.BytesIO(image), formats=("PNG", "JPEG")) as frame:
+            if frame.width * frame.height > 16_000_000:
+                raise HTTPException(413, "Screenshot dimensions are too large")
+            frame.thumbnail((2560, 1440))
+            normalized = io.BytesIO()
+            frame.convert("RGB").save(normalized, format="PNG")
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
+        raise HTTPException(422, "Could not decode screenshot") from None
+    try:
+        result = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng"],
+            input=normalized.getvalue(), capture_output=True, check=True, timeout=12,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise HTTPException(503, "Local screen OCR is unavailable") from None
+    return result.stdout.decode("utf-8", errors="replace").strip()[:20_000]
