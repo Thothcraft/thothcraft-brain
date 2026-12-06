@@ -39,6 +39,8 @@ services:
       THOTH_LOCAL_OWNER_ID: ${THOTH_LOCAL_OWNER_ID:-}
       THOTH_LOCAL_MODEL: local
       THOTH_LOCAL_LLM_URL: http://127.0.0.1:18881/v1
+      THOTH_LOCAL_LLM_TIMEOUT_S: ${THOTH_LOCAL_LLM_TIMEOUT_S:-600}
+      DATABASE_IDLE_TRANSACTION_TIMEOUT_MS: ${DATABASE_IDLE_TRANSACTION_TIMEOUT_MS:-600000}
       THOTH_WHISPER_MODEL: /models/whisper
       THOTH_CAPTURE_DIR: /data/captures
       THOTH_ACTIVITYWATCH_URL: ${THOTH_ACTIVITYWATCH_URL:-}
@@ -70,7 +72,7 @@ services:
       brain:
         condition: service_started
         restart: true
-    command: ["--model", "/models/${THOTH_GGUF:-assistant.gguf}", "--alias", "local", "--host", "127.0.0.1", "--port", "18881", "--ctx-size", "${THOTH_LLM_CONTEXT:-8192}", "--parallel", "1", "--no-webui"]
+    command: ["--model", "/models/${THOTH_GGUF:-assistant.gguf}", "--alias", "local", "--host", "127.0.0.1", "--port", "18881", "--ctx-size", "${THOTH_LLM_CONTEXT:-8192}", "--threads", "${THOTH_LLM_THREADS:-8}", "--parallel", "1", "--no-webui"]
     volumes:
       - type: bind
         source: ${THOTH_MODELS_DIR:-./models}

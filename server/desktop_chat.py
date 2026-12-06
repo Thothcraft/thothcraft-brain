@@ -38,7 +38,8 @@ async def completions(request: Request, _user: User = Depends(local_owner)):
         "messages", "stream", "temperature", "max_tokens", "tools", "tool_choice", "response_format",
     ) if key in data}
     payload["model"] = model
-    client = httpx.AsyncClient(timeout=120, trust_env=False)
+    timeout = float(os.getenv("THOTH_LOCAL_LLM_TIMEOUT_S", "600"))
+    client = httpx.AsyncClient(timeout=timeout, trust_env=False)
     try:
         call = client.build_request("POST", f"{endpoint.rstrip('/')}/chat/completions", json=payload)
         response = await client.send(call, stream=payload.get("stream") is True)
