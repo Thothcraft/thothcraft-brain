@@ -22,7 +22,7 @@ MAX_SCHEMA = 16_000
 MAX_INTERACTIVE = 4
 MAX_MODEL_REQUEST = 1024 * 1024
 MAX_MODEL_EVENT = 256 * 1024
-REASONING_EFFORTS = ("low", "medium", "high")
+REASONING_EFFORTS = ("none", "low", "medium", "high")
 MODEL = "gpt-oss:20b"
 logger = logging.getLogger("edge-codex")
 
@@ -125,7 +125,10 @@ class Runner:
                 logger.warning("Ollama fallback postponed due to low available memory")
                 break
             try:
-                return await asyncio.wait_for(self.turn(endpoint, prompt, effort, schema), timeout=65)
+                timeout = 300 if self.interactive == 0 else 120
+                return await asyncio.wait_for(
+                    self.turn(endpoint, prompt, effort, schema), timeout=timeout
+                )
             except asyncio.CancelledError:
                 await self.stop()
                 raise
