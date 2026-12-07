@@ -406,6 +406,35 @@ def system_observation(sources):
     )
 
 
+SOURCE_LABELS = {"thothd": "Desktop daemon", "thoth-ext": "Browser extension"}
+_DAEMON_FRESH = timedelta(minutes=15)
+
+
+def daemon_activity(db, user_id, start):
+    """Events pushed by local collectors (thothd, browser extension) through
+    the timeline ingest key. They already live in the observation store —
+    this surfaces them to /v1/activity and reports each source's liveness."""
+    rows = list(db.scalars(select(ObservationRow.body).where(
+        ObservationRow.user_id == user_id,
+        ObservationRow.minute >= start,
+        ObservationRow.body["source_id"].as_string().isnot(None))))
+    events, latest = [], {}
+    for body in rows:
+        source = body.get("source_id") or "daemon"
+        events.append(body)
+        try:
+            stamp = datetime.fromisoformat(str(body.get("ts", "")).replace("Z", "+00:00"))
+            if stamp > latest.get(source, datetime.min.replace(tzinfo=timezone.utc)):
+                latest[source] = stamp
+        except (ValueError, OverflowError):
+            continue
+    now = clock()
+    sources = {SOURCE_LABELS.get(source, source):
+               "ok" if now - stamp <= _DAEMON_FRESH else "unavailable"
+               for source, stamp in latest.items()}
+    return events, sources
+
+
 async def collect_forever():
     try:
         await asyncio.to_thread(backfill_legacy)

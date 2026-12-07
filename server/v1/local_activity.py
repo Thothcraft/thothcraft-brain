@@ -137,7 +137,10 @@ async def collect_activity(start):
             return name, "unavailable", []
 
     results = await asyncio.gather(*(collect(name, spec) for name, spec in sources.items()))
+    # Unconfigured collectors are optional integrations — reporting them only
+    # nags the app ("ActivityWatch: not connected") and pollutes the report
+    # evidence. Only configured sources earn a status entry.
     return (
         [event for _, _, events in results for event in events],
-        {name: status for name, status, _ in results},
+        {name: status for name, status, _ in results if status != "not_configured"},
     )

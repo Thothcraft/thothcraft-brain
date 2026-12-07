@@ -36,6 +36,7 @@ from server.auth import get_current_user
 from server.db import Query as ChatRecord, User, get_db, get_db_session
 from server.inference_auth import inference_call
 
+from .edge_timeline import daemon_activity
 from .local_activity import collect_activity
 from .local_tasks import LocalTaskRequest, local_completion, run_task
 
@@ -222,6 +223,10 @@ async def get_activity(limit: int = Query(200, ge=1, le=1000),
         start = datetime.now(timezone.utc) - timedelta(hours=24)
         collected, sources = await collect_activity(start)
         events.extend(collected)
+        daemon_events, daemon_sources = await asyncio.to_thread(
+            daemon_activity, db, user.userId, start)
+        events.extend(daemon_events)
+        sources.update(daemon_sources)
 
     def event_time(event):
         try:
