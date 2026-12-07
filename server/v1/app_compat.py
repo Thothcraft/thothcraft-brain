@@ -888,3 +888,54 @@ async def delete_file_endpoint(name: str, user: User = Depends(get_current_user)
                                db: Session = Depends(get_db)):
     _delete(db, user, "files_endpoint", name)
     return {"ok": True}
+
+
+def _proxy_files(name: str, op: str, method: str, query: str, body: bytes,
+                 endpoint: Dict[str, Any]):
+    """Forward a file-server operation to a published endpoint on the LAN —
+    the hub path that lets remote clients reach devices they can't route to
+    directly. The brain injects the endpoint token; callers only need their
+    own session."""
+    import urllib.error
+    import urllib.request
+    url = endpoint["url"].rstrip("/") + "/" + op.lstrip("/")
+    if query:
+        url += "?" + query
+    req = urllib.request.Request(url, data=body if method != "GET" else None,
+                                 method=method)
+    req.add_header("Authorization", f"Bearer {endpoint.get('token', '')}")
+    if body:
+        req.add_header("Content-Type",
+                       "application/octet-stream" if method == "PUT" else "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.status, resp.read(64 * 1024 * 1024), resp.headers.get("Content-Type", "application/octet-stream")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(1 * 1024 * 1024), "application/json"
+    except OSError:
+        return 502, b'{"error":"endpoint unreachable"}', "application/json"
+
+
+@root_router.api_route("/v2/files/proxy/{name}/{op:path}",
+                       methods=["GET", "PUT", "POST", "DELETE"])
+async def proxy_file_endpoint(name: str, op: str, request: Request,
+                              user: User = Depends(get_current_user),
+                              db: Session = Depends(get_db)):
+    row = db.execute(text(
+        "SELECT body FROM app_doc WHERE user_id = :u "
+        "AND kind = 'files_endpoint' AND doc_id = :d"),
+        {"u": user.userId, "d": name}).fetchone()
+    if not row or not row[0]:
+        raise HTTPException(404, "unknown files endpoint")
+    try:
+        endpoint = json.loads(row[0])
+    except (TypeError, ValueError):
+        raise HTTPException(404, "unknown files endpoint")
+    if not isinstance(endpoint, dict) or not endpoint.get("url"):
+        raise HTTPException(404, "unknown files endpoint")
+    body = await request.body()
+    status, payload, content_type = await asyncio.to_thread(
+        _proxy_files, name, op, request.method,
+        str(request.url.query or ""), body, endpoint)
+    return Response(content=payload, status_code=status,
+                    media_type=content_type)
