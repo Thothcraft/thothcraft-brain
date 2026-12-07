@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 import os
+import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -89,11 +90,26 @@ class ReportContent(BaseModel):
     uncertainty: list[str] = Field(max_length=10)
 
 
+_WORD = re.compile(r"[A-Za-z0-9]")
+
+
+def _degenerate(text):
+    """Reject a summary that is punctuation noise (e.g. 'The ……??…**…??..') —
+    it satisfies min_length=1 but carries no information. Require enough word
+    characters and a sane word-char density."""
+    stripped = text.strip()
+    words = _WORD.findall(stripped)
+    return len(words) < 8 or len(words) / len(stripped) < 0.4
+
+
 def parse_report(output):
     """Accept JSON surrounded by a fence or a short model preamble."""
     opening = output.find("{")
     closing = output.rfind("}")
-    return ReportContent.model_validate_json(output[opening:closing + 1]).model_dump()
+    content = ReportContent.model_validate_json(output[opening:closing + 1])
+    if _degenerate(content.summary):
+        raise ValueError(f"degenerate report summary: {content.summary[:80]!r}")
+    return content.model_dump()
 
 
 def require_owner(user, scope=None):
@@ -458,6 +474,9 @@ async def report_forever():
                         status, delay = "pending", 15 * timedelta(seconds=1)
                     except ValidationError:
                         logger.warning("Edge context report at %s returned an invalid report shape", start)
+                        status, delay = "failed", timedelta(minutes=2)
+                    except ValueError as e:
+                        logger.warning("Edge context report at %s was degenerate: %s", start, e)
                         status, delay = "failed", timedelta(minutes=2)
                     except RuntimeError:
                         logger.warning("Edge Codex could not generate the report at %s", start)
