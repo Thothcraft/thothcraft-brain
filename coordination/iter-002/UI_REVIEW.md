@@ -141,3 +141,51 @@ the brain's compose port was re-published `0.0.0.0:18000`, `THOTH_BIND_IP` in `d
   was dead weight (port 18881 owned by the Vulkan server). Stopped it; kernel OOM-killer had been
   killing Gradle builds (~7 GB RSS). Restart the container with `docker start thothcraft-local-llm-1`
   if the CPU model is needed.
+
+# Round 3 — dead-control removal + root-cause fixes (2026-12-06 ~19:35)
+
+## Fixed this round (verified on rebuilt artifacts)
+
+- **`spawn ENOTDIR` uncaughtException** — `SystemAudioMuteBridge.warm()` spawned the
+  Windows-only `win-audio-helper.exe` on Linux; ENOTDIR throws synchronously (not an
+  'error' event) → crashed main. Now: `ensureStarted` no-ops on non-win32, any spawn
+  error latches `unavailable`, and the spawn call is wrapped for sync throws.
+  10/10 bridge tests pass (test file stubs `process.platform='win32'`).
+- **Settings→General** — Screen Analysis master, Sign-language translation (external
+  sign.mt API — violates local-only), and Multiple Chat Sessions (requires pi_mono,
+  pinned away on edge) rows all hidden on edge builds.
+- **Settings rail** — Notifications and Plan & Usage tabs hidden on edge (all their
+  controls configure cloud-gated assistants/billing).
+- **Tray menu** — Screen Analysis checkbox omitted on edge; "Toggle OMI Bar" omitted
+  on Linux (bar disabled there); "Check for Updates" omitted off win32 (updater is
+  win32-only — the item could only fail).
+- **Home "Set a goal" pill** — QuickGoalsWidget hidden on edge; `/v1/goals/*` 404s
+  meant it could only render a button whose request fails. Fetch skipped entirely.
+- **Phone Tasks tab** — "Couldn't load your questions" no longer shows: a 404 from
+  the task-suggestions endpoint (unimplemented on the brain) now collapses the
+  section instead of error+retry-forever.
+- **Brain root cause** — `edge_timeline.parse_report` now rejects degenerate
+  summaries (<8 word chars or <40% word-char density); 50 stored degenerate reports
+  re-queued and regenerating through gpt-oss (5 already failed-fast under the new
+  gate — the gate catches exactly the noise it was built for).
+
+## Verified working (new edge build, deployed ~/Applications/thothcraft-1.0.35)
+
+- Home clean: no "Set a goal" pill, no suggested questions, ask bar + Connect.
+- Settings→General shows only live controls (Screen Capture, Audio Recording,
+  Actions, Chat history, Meeting detection, Launch at login — text fixed to
+  "sign in", not "sign in to Windows").
+- No new ENOTDIR/spawn errors in main.log (only pre-existing Wayland GPU
+  fallbacks, cosmetic).
+- Phone: Watch "On-phone calibration" page is fully functional — labeled IMU
+  captures (sitting 6×1069 windows, walking/standing/sleeping/unworn) + live
+  posture classification. Previously unreviewed; it's a working feature.
+
+## Still open
+
+- Phone is PIN-locked — the new APK is installed + running but interactive
+  verification of the Tasks-tab fix needs the user to unlock once.
+- Memories "Network Error" persists under OMI_E2E_FAKE_AUTH (the fake token
+  gets 401 from `/v3/memories`; likely resolves under real Google sign-in).
+- Same for Home stats "—" — needs a real session to distinguish auth-401 from
+  missing-endpoint.
