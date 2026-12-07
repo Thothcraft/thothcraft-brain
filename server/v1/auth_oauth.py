@@ -278,6 +278,12 @@ def _web_redirect_allowed(redirect_uri: str) -> bool:
         return False
     if u.scheme != "https":
         return False
+    # Chrome extension identity redirects: https://<extension-id>.chromiumapp.org/
+    # is the only redirect chrome.identity.launchWebAuthFlow can land on. These
+    # origins only resolve inside that extension, like the hub origins they are
+    # navigation targets, not Google-console URIs.
+    if u.netloc.endswith(".chromiumapp.org"):
+        return True
     origin = f"{u.scheme}://{u.netloc}"
     return origin in allowed or u.netloc == "localhost" or u.netloc == "127.0.0.1"
 
