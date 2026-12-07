@@ -173,6 +173,47 @@ async def create_action_item(payload: Dict[str, Any] = Body(...),
     return _put(db, user, "action_item", payload)
 
 
+# Per-id surface the desktop sync engine drives (census + per-id read/write).
+# `/ids` must be declared BEFORE `/{item_id}` or FastAPI binds "ids" as an id.
+@router.get("/action-items/ids")
+async def action_item_ids(completed: bool = Query(False),
+                          user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.execute(text(
+        "SELECT body FROM app_doc WHERE user_id = :u AND kind = 'action_item'"),
+        {"u": user.userId}).fetchall()
+    ids = []
+    for (body,) in rows:
+        try:
+            doc = json.loads(body)
+        except (TypeError, ValueError):
+            continue
+        if bool(doc.get("completed")) == completed and doc.get("id"):
+            ids.append(str(doc["id"]))
+    return {"ids": ids}
+
+
+@router.get("/action-items/{item_id}")
+async def get_action_item(item_id: str, user: User = Depends(get_current_user),
+                          db: Session = Depends(get_db)):
+    return _get(db, user, "action_item", item_id)
+
+
+@router.patch("/action-items/{item_id}")
+async def patch_action_item(item_id: str, payload: Dict[str, Any] = Body(...),
+                            user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    doc = _get(db, user, "action_item", item_id)
+    doc.update(payload)
+    doc["id"] = item_id
+    return _put(db, user, "action_item", doc)
+
+
+@router.delete("/action-items/{item_id}")
+async def delete_action_item(item_id: str, user: User = Depends(get_current_user),
+                             db: Session = Depends(get_db)):
+    _delete(db, user, "action_item", item_id)
+    return {"status": "ok"}
+
+
 @router.get("/folders")
 async def list_folders(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return _list(db, user, "folder", 200, 0)

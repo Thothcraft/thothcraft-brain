@@ -45,8 +45,13 @@ def local_completion(messages: list[dict]) -> tuple[str, str]:
     endpoint = os.getenv("THOTH_LOCAL_LLM_URL", "")
     model = os.getenv("THOTH_LOCAL_MODEL", "")
     parsed = urlsplit(endpoint)
-    if (not model or parsed.scheme != "http" or
-            parsed.hostname not in {"127.0.0.1", "::1"} or
+    host = parsed.hostname or ""
+    try:
+        import ipaddress
+        private = ipaddress.ip_address(host).is_private or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        private = host in {"host.docker.internal", "localhost"}
+    if (not model or parsed.scheme != "http" or not private or
             parsed.username or parsed.query or parsed.fragment):
         raise HTTPException(503, "A loopback local model is not configured")
     request = Request(
