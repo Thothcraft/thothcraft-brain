@@ -2,6 +2,7 @@
 
 import json
 import os
+import ipaddress
 from urllib.parse import urlsplit
 
 import httpx
@@ -19,7 +20,12 @@ async def completions(request: Request, _user: User = Depends(local_owner)):
     endpoint = os.getenv("THOTH_LOCAL_LLM_URL", "")
     target = urlsplit(endpoint)
     model = os.getenv("THOTH_LOCAL_MODEL", "")
-    if (not model or target.scheme != "http" or target.hostname not in {"127.0.0.1", "::1"}
+    host = target.hostname or ""
+    try:
+        private = ipaddress.ip_address(host).is_private or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        private = host in {"host.docker.internal", "localhost"}
+    if (not model or target.scheme != "http" or not private
             or target.username or target.query or target.fragment):
         raise HTTPException(503, "Local model is unavailable")
     body = bytearray()

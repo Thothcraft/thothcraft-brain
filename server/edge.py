@@ -77,8 +77,11 @@ desktop_origins = [origin.strip() for origin in os.getenv("THOTH_DESKTOP_ORIGINS
 if desktop_origins:
     if "*" in desktop_origins:
         raise RuntimeError("Configure exact desktop browser origins")
+    # Packaged desktop apps serve the renderer from an ephemeral loopback
+    # port, so trusted local origins also come through the loopback regex.
     app.add_middleware(
         CORSMiddleware, allow_origins=desktop_origins,
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
         allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=["*"],
     )
