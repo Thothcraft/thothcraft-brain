@@ -80,7 +80,7 @@ class Runner:
             "supported_in_api": True,
             "priority": 0,
             "supports_parallel_tool_calls": False,
-            "truncation_policy": {"mode": "bytes", "limit": 10000},
+            "truncation_policy": {"mode": "bytes", "limit": MAX_PROMPT},
         }
         self.catalog.write_text(json.dumps({"models": [fallback_catalog]}), encoding="utf-8")
         self.interactive = 0
