@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -90,16 +90,17 @@ class ReportContent(BaseModel):
     uncertainty: list[str] = Field(max_length=10)
 
 
-_WORD = re.compile(r"[A-Za-z0-9]")
+_WORD = re.compile(r"[A-Za-z]{3,}")
+_NOISE_RUN = re.compile(r"[^\w\s]{4,}")
 
 
 def _degenerate(text):
-    """Reject a summary that is punctuation noise (e.g. 'The ……??…**…??..') —
-    it satisfies min_length=1 but carries no information. Require enough word
-    characters and a sane word-char density."""
+    """Reject a summary that is punctuation noise (e.g. 'The ……??…**…??..',
+    'The content is ..?.. …') — it satisfies min_length=1 but carries no
+    information. Require enough real words (letters, len>=3) and no long
+    runs of punctuation/unicode noise."""
     stripped = text.strip()
-    words = _WORD.findall(stripped)
-    return len(words) < 8 or len(words) / len(stripped) < 0.4
+    return len(_WORD.findall(stripped)) < 8 or bool(_NOISE_RUN.search(stripped))
 
 
 def parse_report(output):
@@ -270,9 +271,25 @@ def timeline(response: Response, minutes: int = Query(60, ge=1, le=1440), end: A
 
 
 
-def compact_evidence(events, byte_limit):
-    bounded = []
+def compact_evidence(events, byte_limit, per_label=6):
+    # Collapse floods of identical observations (e.g. per-minute health pings) —
+    # repetitive evidence dominates the prompt and degenerates the model's output.
+    counts = Counter()
+    deduped, tails, tail_ts = [], Counter(), {}
     for event in events:
+        key = (event.get("device"), event.get("kind"), event.get("label"))
+        counts[key] += 1
+        if counts[key] <= per_label:
+            deduped.append(event)
+        else:
+            tails[key] += 1
+            tail_ts[key] = event.get("ts")
+    for (device, kind, label), count in tails.items():
+        deduped.append({"id": f"collapsed:{label}", "device": device, "kind": kind,
+                        "label": label, "ts": tail_ts[(device, kind, label)],
+                        "detail": f"Repeated {count} additional times"})
+    bounded = []
+    for event in deduped:
         item = dict(event)
         if item.get("label") == "Copied to clipboard":
             item.pop("detail", None)
@@ -459,10 +476,7 @@ async def report_forever():
                         f"Evidence may be incomplete.\nEvidence JSON (bounded excerpt):\n{evidence}"
                     )
                     try:
-                        output = await complete(
-                            prompt, background=True, effort="low",
-                            schema=ReportContent.model_json_schema(),
-                        )
+                        output = await complete(prompt, background=True, effort="low")
                         result = parse_report(output)
                         result.update(prompt_version=PROMPT_VERSION, model="gpt-oss:20b",
                                       generated_at=clock().isoformat(), evidence_count=len(visible),
@@ -473,7 +487,8 @@ async def report_forever():
                     except CodexBusy:
                         status, delay = "pending", 15 * timedelta(seconds=1)
                     except ValidationError:
-                        logger.warning("Edge context report at %s returned an invalid report shape", start)
+                        logger.warning("Edge context report at %s returned an invalid report shape: %r",
+                                       start, output[:200])
                         status, delay = "failed", timedelta(minutes=2)
                     except ValueError as e:
                         logger.warning("Edge context report at %s was degenerate: %s", start, e)

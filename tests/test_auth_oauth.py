@@ -47,11 +47,19 @@ def test_authorize_redirects_to_google(client):
     assert flow["c"] == AUTH_PARAMS["code_challenge"]
 
 
+def test_authorize_allows_chromiumapp_redirect(client):
+    p = dict(AUTH_PARAMS, redirect_uri="https://egpiiaihfnhfaohg.chromiumapp.org/cb")
+    r = client.get("/v1/auth/authorize", params=p, follow_redirects=False)
+    assert r.status_code == 302
+    assert r.headers["location"].startswith("https://accounts.google.com/")
+
+
 def test_authorize_rejects_bad_inputs(client):
     for override, code in (
         ({"provider": "apple"}, 400),
         ({"redirect_uri": "https://evil.example.com/cb"}, 400),
         ({"redirect_uri": "http://10.0.0.5/cb"}, 400),
+        ({"redirect_uri": "http://ext.chromiumapp.org/cb"}, 400),
         ({"code_challenge": "short"}, 400),
         ({"code_challenge_method": "plain"}, 400),
     ):

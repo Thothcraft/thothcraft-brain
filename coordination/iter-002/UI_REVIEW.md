@@ -189,3 +189,73 @@ the brain's compose port was re-published `0.0.0.0:18000`, `THOTH_BIND_IP` in `d
   gets 401 from `/v3/memories`; likely resolves under real Google sign-in).
 - Same for Home stats "—" — needs a real session to distinguish auth-401 from
   missing-endpoint.
+
+# Round 4 — platform-gated controls, spawn-hardening, phone auth SOLVED (2026-12-06 ~23:45)
+
+## Fixed this round (all verified live on the rebuilt edge build)
+
+- **About tab** — "Software updates" / "Receive beta updates" / "Update ready" rows
+  hidden off-win32 (electron-updater is win32-only in main; every control was a
+  dead no-op on Linux). Renderer now gets `window.omi.platform` from the preload.
+- **Shortcuts tab** — "Summon hotkey" card hidden on Linux. More importantly, the
+  summon chord is no longer REGISTERED on Linux at all: `registerOverlayShortcut`/
+  `setOverlayAccelerator` return early, so the app stops stealing Shift+Space
+  (or whatever chord) OS-wide for a gesture that can never fire (bar can't exist).
+- **Privacy tab** — "Hide the Thothcraft bar from screen sharing" hidden on Linux
+  (pref applies only to the bar window, which can't exist); "Screen Sharing in
+  Chat" hidden on edge (capture_screen is a pi_mono tool; legacy_sse has no tool
+  loop, so the consent gate can never be exercised).
+- **Rewind tab** — "Screen activity → memories", "Notification presentation", and
+  "Automatically suggest goals" hidden on edge (all three services are already
+  edge-gated off in main — the rows configured dead systems).
+- **Spawn-error hardening (same ENOTDIR class, two more bridges)** —
+  `automation/bridge.ts` (win-automation-helper.exe) now platform-gates
+  `ensureStarted` to win32 + wraps spawn; `ocr/helperProcess.ts` wraps its spawn
+  (Linux-aware but still threw synchronously on bad paths). Both latch
+  `unavailable` on ANY spawn error, not just ENOENT.
+- **Phone auth — SOLVED, real session live.** The dev APK previously defaulted to
+  the `localDev` profile → Firebase Auth emulator + a `local-dev/custom-token`
+  endpoint the Edge Brain doesn't serve → the 8s `refreshIdToken` timeouts and the
+  eternal "Something went wrong". Rebuilt with `--dart-define=OMI_APP_PROFILE=thoth`
+  (real Firebase `thothcraft` project) + `API_BASE_URL=http://10.0.0.59:18000/` and
+  extended the thoth debug routing gate in `env.dart` to accept private-network
+  hosts (was `127.0.0.1`-only — the adb-reverse shape). First boot found a persisted
+  real session: **signed in as `FM5mqXTtvcg8yQyvS5rhNb2TXq03`, the brain's
+  `THOTH_LOCAL_OWNER_FIREBASE_UID`**.
+
+## Phone verified under real auth (debug APK, thoth profile)
+
+- **Home**: live Activity timeline streaming per-minute system rows ("Connected").
+- **Tasks**: clean "No Tasks Yet" — no error banner at all.
+- **Room**: live Room1 radar (presence empty 68%, zone EMPTY 68%), Edge AI card
+  all-green (brain up, stt/tts/llm served), task-model dropdowns populated
+  (presence-snr@1, zone-snr@1, har-rules@1).
+- **getUserSubscription** returns a live brain response — LAN auth + the brain's
+  Firebase verification both work end to end.
+
+## Release assets (re-uploaded to iter-002)
+
+- `thoth-1.0.35.AppImage` / `thoth_1.0.35_amd64.deb` — edge build with all fixes.
+- `thoth-1.0.543-dev.apk` — **replaced the broken localDev build**: now
+  `OMI_APP_PROFILE=thoth` + `API_BASE_URL=https://api.thothcraft.com/`, which is
+  the only release-valid pairing (release+thoth requires the pinned default
+  origin; a LAN http:// build is rejected by `validateStartupRouting` in release).
+  The previously published APK could never have worked for any downloader — it
+  defaulted to localDev and looped a Firebase-emulator refresh forever.
+
+## Gotcha logged (cost one full rebuild)
+
+- `source config/thothcraft-edge.conf` does NOT export the vars — plain `VAR=x`
+  lines never reach `pnpm build:linux`'s child process. Use
+  `env $(grep -vE '^\s*(#|$)' config/thothcraft-edge.conf | xargs)` or `set -a`
+  before sourcing. A build without them produces `IS_EDGE = false` bundles where
+  every gate is compiled out — verify with:
+  `grep -o "IS_EDGE = [a-z]*" dist/linux-unpacked/resources/app.asar-extracted/out/renderer/assets/index-*.js`
+
+## Still open
+
+- Desktop Memories "Network Error" + Home stats "—" remain fake-auth artifacts —
+  the phone proved the same endpoints work under a real Firebase session.
+- `build:linux` still doesn't source/load the edge conf — pipeline wiring for a
+  permanent fix (e.g. a `build:linux:edge` script) not done.
+- Wayland GPU-process crashes continue (cosmetic; software-render fallback works).
