@@ -275,7 +275,7 @@ def compact_evidence(events, byte_limit, per_label=6):
     # Collapse floods of identical observations (e.g. per-minute health pings) —
     # repetitive evidence dominates the prompt and degenerates the model's output.
     counts = Counter()
-    deduped, tails = [], Counter()
+    deduped, tails, tail_ts = [], Counter(), {}
     for event in events:
         key = (event.get("device"), event.get("kind"), event.get("label"))
         counts[key] += 1
@@ -283,9 +283,11 @@ def compact_evidence(events, byte_limit, per_label=6):
             deduped.append(event)
         else:
             tails[key] += 1
+            tail_ts[key] = event.get("ts")
     for (device, kind, label), count in tails.items():
         deduped.append({"id": f"collapsed:{label}", "device": device, "kind": kind,
-                        "label": label, "detail": f"Repeated {count} additional times"})
+                        "label": label, "ts": tail_ts[(device, kind, label)],
+                        "detail": f"Repeated {count} additional times"})
     bounded = []
     for event in deduped:
         item = dict(event)
@@ -474,10 +476,7 @@ async def report_forever():
                         f"Evidence may be incomplete.\nEvidence JSON (bounded excerpt):\n{evidence}"
                     )
                     try:
-                        output = await complete(
-                            prompt, background=True, effort="low",
-                            schema=ReportContent.model_json_schema(),
-                        )
+                        output = await complete(prompt, background=True, effort="low")
                         result = parse_report(output)
                         result.update(prompt_version=PROMPT_VERSION, model="gpt-oss:20b",
                                       generated_at=clock().isoformat(), evidence_count=len(visible),
@@ -488,7 +487,8 @@ async def report_forever():
                     except CodexBusy:
                         status, delay = "pending", 15 * timedelta(seconds=1)
                     except ValidationError:
-                        logger.warning("Edge context report at %s returned an invalid report shape", start)
+                        logger.warning("Edge context report at %s returned an invalid report shape: %r",
+                                       start, output[:200])
                         status, delay = "failed", timedelta(minutes=2)
                     except ValueError as e:
                         logger.warning("Edge context report at %s was degenerate: %s", start, e)
