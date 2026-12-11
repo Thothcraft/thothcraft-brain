@@ -128,6 +128,36 @@ def edge_account(user: User = Depends(local_owner)):
     return {"username": user.username, "email": user.email}
 
 
+@app.get("/v1/local/compute-link")
+def compute_link(user: User = Depends(local_owner)):
+    """Sense+compute link state written by the thoth-brainlink daemon:
+    this headless box's BLE commissioning state and the room1 sense
+    node that owns it. No daemon yet -> unprovisioned."""
+    import json as _json
+    doc = None
+    for path in (Path("/var/lib/thothcraft/brainlink.json"),
+                 Path.home() / ".local" / "state" / "thothcraft" / "brainlink.json"):
+        try:
+            doc = _json.loads(path.read_text())
+            break
+        except OSError:
+            continue
+    if doc is None:
+        doc = {"state": {"state": "unprovisioned"}, "sense": {}}
+    sense = doc.get("sense") or {}
+    return {
+        "state": (doc.get("state") or {}).get("state", "unprovisioned"),
+        "ip": (doc.get("state") or {}).get("ip"),
+        "sense": {
+            "device_id": sense.get("device_id"),
+            "name": sense.get("name"),
+            "ip": sense.get("ip"),
+            "port": sense.get("port"),
+            "linked": bool(sense),
+        },
+    }
+
+
 async def bounded_body(request: Request, limit: int) -> bytes:
     body = bytearray()
     async for chunk in request.stream():
