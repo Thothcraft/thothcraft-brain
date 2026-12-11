@@ -589,7 +589,8 @@ async def report_forever():
                         f"Evidence may be incomplete.\nEvidence JSON (bounded excerpt):\n{evidence}"
                     )
                     try:
-                        output = await complete(prompt, background=True, effort="low")
+                        output = await complete(prompt, background=True, effort="low",
+                                                schema=ReportContent.model_json_schema())
                         result = parse_report(output)
                         result.update(prompt_version=PROMPT_VERSION, model="gpt-oss:20b",
                                       generated_at=clock().isoformat(), evidence_count=len(visible),
