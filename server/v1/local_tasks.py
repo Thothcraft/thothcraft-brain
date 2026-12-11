@@ -153,7 +153,12 @@ def _run_agent(task_id: str, workdir: str, task: "LocalTaskRequest") -> str:
     req = Request(url + "/complete",
                   data=json.dumps({
                       "prompt": agent_prompt, "background": False,
-                      "effort": "medium", "cwd": workdir, "tools": True,
+                      "effort": "medium",
+                      # runner lives on the host: /host/X -> $HOME-relative
+                      "cwd": workdir.replace(
+                          "/host/", os.getenv("THOTH_HOST_HOME",
+                                              "/home/gad") + "/", 1),
+                      "tools": True,
                   }).encode(),
                   headers={"Authorization": f"Bearer {token}",
                            "Content-Type": "application/json"})
