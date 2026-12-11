@@ -239,6 +239,8 @@ class Runner:
                 not in (None, tools)):
             await self.stop()
         self.tools_mode = tools
+        if self.model_bridge is not None:
+            self.model_bridge.tools_allowed = tools
         await self.start(endpoint)
         thread = await self.request("thread/start", {
             "model": MODEL, "cwd": str(cwd or self.work), "ephemeral": True,
@@ -336,7 +338,8 @@ class ModelHandler(BaseHTTPRequestHandler):
             size = int(self.headers["Content-Length"])
             if not 0 < size <= MAX_MODEL_REQUEST:
                 return self.send_error(413)
-            body = tool_free_request(self.rfile.read(size))
+            body = tool_free_request(self.rfile.read(size),
+                                     self.server.tools_allowed)
         except (KeyError, ValueError, TypeError, OSError):
             return self.send_error(400)
         target = urlsplit(endpoint)
@@ -357,7 +360,9 @@ class ModelHandler(BaseHTTPRequestHandler):
             if upstream.status >= 400:
                 return
             while line := upstream.readline(MAX_MODEL_EVENT + 1):
-                if len(line) > MAX_MODEL_EVENT or not text_only_event(line):
+                if len(line) > MAX_MODEL_EVENT or (
+                    not self.server.tools_allowed
+                    and not text_only_event(line)):
                     return
                 self.wfile.write(line)
         except (HTTPException, OSError, ValueError, AttributeError, TypeError):
@@ -367,6 +372,8 @@ class ModelHandler(BaseHTTPRequestHandler):
 
 
 class ModelBridge(ThreadingHTTPServer):
+    tools_allowed = False
+
     def __init__(self, backends):
         self.token = secrets.token_hex(32)
         self.authorization = f"Bearer {self.token}".encode()
