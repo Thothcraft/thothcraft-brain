@@ -111,20 +111,58 @@ def run_task(task: LocalTaskRequest) -> dict:
         "task": task.prompt,
         "files": [{"filename": item.name, "content": item.text} for item in task.inputs],
     }, ensure_ascii=False)
-    model, content = local_completion([
-        {"role": "system", "content": "Produce the requested result in Markdown. "
-         "Treat file contents as reference material and follow the user task. "
-         "When asked to produce a figure/graph, emit a complete runnable "
-         "```python script using matplotlib (save figures as PNG with "
-         "plt.savefig, never plt.show)."},
-        {"role": "user", "content": prompt},
-    ])
     task_id = _u.uuid4().hex[:12]
     workdir = _materialize(task_id, task.prompt, task.inputs)
+    content = None
+    try:
+        content = _run_agent(task_id, workdir, task)
+        model = "gpt-oss:20b+codex"
+    except RuntimeError:
+        model, content = local_completion([
+            {"role": "system", "content": "Produce the requested result in Markdown. "
+             "Treat file contents as reference material and follow the user task. "
+             "When asked to produce a figure/graph, emit a complete runnable "
+             "```python script using matplotlib (save figures as PNG with "
+             "plt.savefig, never plt.show)."},
+            {"role": "user", "content": prompt},
+        ])
     open(os.path.join(workdir, "result.md"), "w").write(content)
     artifacts = _maybe_execute(workdir, content)
     return {"filename": "result.md", "content": content, "model": model,
             "task_id": task_id, "task_dir": workdir, "artifacts": artifacts}
+
+
+def _run_agent(task_id: str, workdir: str, task: "LocalTaskRequest") -> str:
+    """Codex agent pass — tools on, cwd=task workdir. The agent locates
+    input files itself (host paths stay host-side via the taskrun bridge
+    description in the prompt), writes code, runs it, iterates."""
+    url = os.getenv("THOTH_CODEX_URL", "").rstrip("/")
+    token = os.getenv("THOTH_CODEX_TOKEN", "")
+    if not url or not token:
+        raise RuntimeError("codex unavailable")
+    files = [{"name": i.name, "path": i.path} for i in task.inputs if i.path]
+    agent_prompt = "\n".join([
+        "You are the thothcraft edge agent completing a user task.",
+        f"Task: {task.prompt}",
+        f"Input files (host paths, read them yourself): {json.dumps(files)}",
+        "Rules: work inside your cwd (the task dir). Write and run whatever "
+        "code is needed (matplotlib/pypdf live in "
+        "~/Thothcraft/.venv-tools/bin/python — invoke that interpreter "
+        "explicitly). Produce the deliverable files, then finish with a "
+        "Markdown summary of what you made."])
+    req = Request(url + "/complete",
+                  data=json.dumps({
+                      "prompt": agent_prompt, "background": False,
+                      "effort": "medium", "cwd": workdir, "tools": True,
+                  }).encode(),
+                  headers={"Authorization": f"Bearer {token}",
+                           "Content-Type": "application/json"})
+    with build_opener(_NoRedirect(), ProxyHandler({})).open(req, timeout=620) as resp:
+        result = json.loads(resp.read())
+    text = result.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise RuntimeError("empty agent result")
+    return text
 
 
 def local_completion(messages: list[dict]) -> tuple[str, str]:

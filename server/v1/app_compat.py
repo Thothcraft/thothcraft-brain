@@ -295,6 +295,37 @@ async def run_local_task(task: LocalTaskRequest, user: User = Depends(get_curren
     return await asyncio.to_thread(run_task, task)
 
 
+@router.get("/local-tasks/{task_id}/status")
+async def local_task_status(task_id: str, user: User = Depends(get_current_user)):
+    """Task progress for ChatGPT-style indicators: codex /status activity
+    + the task dir's current artifacts."""
+    import os as _os
+    import urllib.request as _u
+    if not _local_owner(user):
+        raise HTTPException(404, "Local tasks are unavailable for this account")
+    workdir = _os.path.join(
+        _os.getenv("THOTH_TASK_DIR", "/host/Thothcraft/tasks"), task_id)
+    if not _os.path.isdir(workdir):
+        raise HTTPException(404, "Unknown task")
+    activity, busy = "idle", False
+    url = _os.getenv("THOTH_CODEX_URL", "").rstrip("/")
+    token = _os.getenv("THOTH_CODEX_TOKEN", "")
+    try:
+        req = _u.Request(url + "/status",
+                         headers={"Authorization": f"Bearer {token}"})
+        st = json.loads(_u.urlopen(req, timeout=3).read())
+        activity, busy = st.get("activity", "idle"), st.get("busy", False)
+    except Exception:
+        pass
+    files = sorted(_os.path.relpath(
+        _os.path.join(root, f), workdir)
+        for root, _d, fs in _os.walk(workdir) for f in fs)
+    done = _os.path.isfile(_os.path.join(workdir, "result.md"))
+    return {"task_id": task_id,
+            "state": "running" if busy else ("done" if done else "unknown"),
+            "activity": activity, "files": files}
+
+
 # -- memories (v3 namespace) -----------------------------------------------------
 
 @root_router.get("/v3/memories")

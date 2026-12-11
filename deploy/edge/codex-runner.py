@@ -92,11 +92,14 @@ class Runner:
         self.retry_native_at = 0.0
         self.model_bridge = None
 
-    async def complete(self, prompt, background, effort="low", schema=None):
+    async def complete(self, prompt, background, effort="low", schema=None,
+                       cwd=None, tools=False):
         if background:
             if self.interactive or self.background or self.slot.locked():
                 raise Busy
-            self.background = asyncio.create_task(self.run(prompt, effort, schema))
+            self.background = asyncio.create_task(
+                    self.run(prompt, effort, schema, cwd=cwd,
+                             tools=tools))
             try:
                 async with self.slot:
                     return await self.background
@@ -111,11 +114,12 @@ class Runner:
             if self.background and not self.background.done() and not self.background.cancelling():
                 self.background.cancel()
             async with self.slot:
-                return await self.run(prompt, effort, schema)
+                return await self.run(prompt, effort, schema, cwd=cwd,
+                                  tools=tools)
         finally:
             self.interactive -= 1
 
-    async def run(self, prompt, effort, schema):
+    async def run(self, prompt, effort, schema, cwd=None, tools=False):
         clock = asyncio.get_running_loop().time
         endpoints = self.backends
         if len(endpoints) > 1 and clock() < self.retry_native_at:
@@ -127,7 +131,7 @@ class Runner:
             try:
                 timeout = 300 if self.interactive == 0 else 120
                 return await asyncio.wait_for(
-                    self.turn(endpoint, prompt, effort, schema), timeout=timeout
+                    self.turn(endpoint, prompt, effort, schema, cwd=cwd, tools=tools), timeout=timeout
                 )
             except asyncio.CancelledError:
                 await self.stop()
@@ -168,7 +172,9 @@ class Runner:
             provider_auth = ["-c", 'model_providers.thoth-local.env_key="THOTH_CODEX_PROVIDER_TOKEN"']
         self.process = await asyncio.create_subprocess_exec(
             os.getenv("THOTH_CODEX_BIN", "codex"), "app-server", "--stdio",
-            "--disable", "shell_tool", "--disable", "shell_snapshot",
+            *([] if getattr(self, "tools_mode", False)
+              else ["--disable", "shell_tool"]),
+            "--disable", "shell_snapshot",
             "--disable", "shell_snapshot_v2", "--disable", "plugins", "--disable", "apps",
             "--disable", "view_image", "--disable", "image_generation",
             "--disable", "multi_agent", "--disable", "multi_agent_v2",
@@ -224,11 +230,15 @@ class Runner:
             if notifications is not None:
                 notifications.append(message)
 
-    async def turn(self, endpoint, prompt, effort, schema):
+    async def turn(self, endpoint, prompt, effort, schema,
+                   cwd=None, tools=False):
+        self.last_activity = "starting"
+        self.tools_mode = bool(tools)
         await self.start(endpoint)
         thread = await self.request("thread/start", {
-            "model": MODEL, "cwd": str(self.work), "ephemeral": True,
-            "sandbox": "read-only", "approvalPolicy": "never",
+            "model": MODEL, "cwd": str(cwd or self.work), "ephemeral": True,
+            "sandbox": "workspace-write" if tools else "read-only",
+            "approvalPolicy": "never",
         })
         thread_id = thread["thread"]["id"]
         pending = []
@@ -247,7 +257,15 @@ class Runner:
                 continue
             if message.get("method") == "item/completed":
                 item = params.get("item", {})
-                if item.get("type") == "agentMessage":
+                it = item.get("type")
+                if it == "commandExecution":
+                    self.last_activity = "running: " + str(
+                        item.get("command") or "")[:80]
+                elif it == "fileChange":
+                    self.last_activity = "writing: " + str(
+                        item.get("path") or item.get("changes") or "")[:80]
+                elif it == "agentMessage":
+                    self.last_activity = "answering"
                     answer = item.get("text", "").strip()
             if message.get("method") == "turn/completed":
                 if params["turn"]["status"] != "completed" or not answer:
@@ -363,6 +381,15 @@ class Handler(BaseHTTPRequestHandler):
         self.request.settimeout(5)
         super().setup()
 
+    def do_GET(self):
+        if self.path == "/status":
+            r = self.server.runner
+            self.reply(200, {
+                "busy": bool(r.background or r.interactive or r.slot.locked()),
+                "activity": getattr(r, "last_activity", "idle")})
+            return
+        self.reply(404, {})
+
     def reply(self, status, body):
         data = json.dumps(body).encode()
         self.send_response(status)
@@ -396,11 +423,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {})
         except (ValueError, TypeError, KeyError, OSError):
             return self.reply(400, {})
+        if body.get("cwd") is not None and not isinstance(body["cwd"], str):
+            return self.reply(400, {})
         future = asyncio.run_coroutine_threadsafe(
-            self.server.runner.complete(prompt, background, effort, schema), self.server.loop
-        )
+            self.server.runner.complete(
+                prompt, background, effort, schema,
+                cwd=body.get("cwd"), tools=bool(body.get("tools"))),
+            self.server.loop)
         try:
-            result = future.result(timeout=300)
+            result = future.result(timeout=600)
         except Busy:
             return self.reply(409, {})
         except FutureTimeout:
