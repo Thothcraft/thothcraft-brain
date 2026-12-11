@@ -136,7 +136,8 @@ class Runner:
             except asyncio.CancelledError:
                 await self.stop()
                 raise
-            except (RuntimeError, OSError, ValueError, asyncio.TimeoutError):
+            except (RuntimeError, OSError, ValueError, asyncio.TimeoutError) as exc:
+                logger.warning("codex turn failed (%s): %r", endpoint, exc)
                 await self.stop()
                 if endpoint == self.backends[0]:
                     self.retry_native_at = clock() + 30
@@ -190,7 +191,7 @@ class Runner:
             "-c", "model_providers.thoth-local.stream_max_retries=0",
             "-c", f"model_catalog_json={json.dumps(str(self.catalog))}",
             cwd=self.work, env=env, stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=open("/tmp/codex-stderr.log","ab"),
             start_new_session=True, limit=4 * MAX_BODY,
         )
         self.endpoint = endpoint
@@ -262,6 +263,7 @@ class Runner:
             if message.get("method") == "item/completed":
                 item = params.get("item", {})
                 it = item.get("type")
+                logger.warning("item: %s %s", it, str(item)[:160])
                 if it == "commandExecution":
                     self.last_activity = "running: " + str(
                         item.get("command") or "")[:80]
@@ -271,6 +273,8 @@ class Runner:
                 elif it == "agentMessage":
                     self.last_activity = "answering"
                     answer = item.get("text", "").strip()
+            if message.get("method") and "item" in message["method"]:
+                pass
             if message.get("method") == "turn/completed":
                 if params["turn"]["status"] != "completed" or not answer:
                     raise RuntimeError("Codex returned no answer")
