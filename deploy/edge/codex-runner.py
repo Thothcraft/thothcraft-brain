@@ -233,7 +233,11 @@ class Runner:
     async def turn(self, endpoint, prompt, effort, schema,
                    cwd=None, tools=False):
         self.last_activity = "starting"
-        self.tools_mode = bool(tools)
+        tools = bool(tools)
+        if (self.process and getattr(self, "tools_mode", None)
+                not in (None, tools)):
+            await self.stop()
+        self.tools_mode = tools
         await self.start(endpoint)
         thread = await self.request("thread/start", {
             "model": MODEL, "cwd": str(cwd or self.work), "ephemeral": True,
