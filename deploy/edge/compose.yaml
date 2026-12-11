@@ -58,6 +58,13 @@ services:
         source: ${THOTH_MODELS_DIR:-./models}
         target: /models
         read_only: true
+      - type: bind
+        source: ${THOTH_HOST_DATA:-~/Thothcraft}
+        target: /host/Thothcraft
+      - type: bind
+        source: ${THOTH_HOST_DOWNLOADS:-~/Downloads}
+        target: /host/Downloads
+        read_only: true
         bind:
           create_host_path: false
     healthcheck:
@@ -82,6 +89,13 @@ services:
       - type: bind
         source: ${THOTH_MODELS_DIR:-./models}
         target: /models
+        read_only: true
+      - type: bind
+        source: ${THOTH_HOST_DATA:-~/Thothcraft}
+        target: /host/Thothcraft
+      - type: bind
+        source: ${THOTH_HOST_DOWNLOADS:-~/Downloads}
+        target: /host/Downloads
         read_only: true
         bind:
           create_host_path: false

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -11,7 +12,8 @@ from pydantic import BaseModel, Field
 
 class TaskInput(BaseModel):
     name: str = Field(min_length=1, max_length=255)
-    text: str = Field(max_length=50_000)
+    text: str = Field(default="", max_length=50_000)
+    path: str = ""  # host path the brain reads itself (pdf/images/text)
 
 
 class LocalTaskRequest(BaseModel):
@@ -24,9 +26,85 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+_TASK_ROOT = os.getenv("THOTH_TASK_DIR", "/host/Thothcraft/tasks")
+_TOOLS_PY = os.getenv("THOTH_TOOLS_PY", "/host/Thothcraft/.venv-tools/bin/python")
+
+
+_TASKRUN = os.getenv("THOTH_TASKRUN_URL", "http://172.19.0.1:18900")
+
+
+def _taskrun(op: str, payload: dict) -> dict:
+    req = Request(_TASKRUN + op, data=json.dumps(payload).encode(),
+                  headers={"Content-Type": "application/json"})
+    return json.loads(build_opener(_NoRedirect(), ProxyHandler({})).open(req, timeout=310).read())
+
+
+def _read_input(item: "TaskInput") -> str:
+    """Inline text wins; otherwise read the host path — PDFs go through
+    pdftotext, everything else is read as text. Capped per file."""
+    if item.text:
+        return item.text
+    if not item.path:
+        return ""
+    import subprocess as _sp
+    p = os.path.expanduser(item.path)
+    if not os.path.isfile(p):
+        # host path inside the container: ~/X and /home/<u>/X -> /host/home
+        for alt in (re.sub(r"^/home/[^/]+", "/host/home", p),
+                    re.sub(r"^~", "/host/home", p),
+                    "/host/Downloads/" + os.path.basename(p)):
+            if os.path.isfile(alt):
+                p = alt
+                break
+    if not os.path.isfile(p):
+        raise HTTPException(422, f"Input file not found: {item.path}")
+    try:
+        return _taskrun("/read", {"path": item.path}).get("text", "")
+    except Exception as exc:
+        raise HTTPException(422, f"Input file unreadable: {item.path}") from exc
+
+
+def _materialize(task_id: str, prompt: str, inputs: list) -> str:
+    """tasks/<id>/ on the host — prompt, manifest; artifacts join after
+    execution."""
+    import time as _t
+    d = os.path.join(_TASK_ROOT, task_id)
+    os.makedirs(d, exist_ok=True)
+    json.dump({"task_id": task_id, "prompt": prompt,
+               "created_at": int(_t.time()),
+               "inputs": [{"name": i.name, "path": i.path} for i in inputs]},
+              open(os.path.join(d, "task.json"), "w"), indent=2)
+    return d
+
+
+_CODE_RE = __import__("re").compile(r"```python\n(.*?)```", __import__("re").S)
+
+
+def _maybe_execute(workdir: str, content: str) -> list:
+    """If the model emitted a ```python block, run it in the task dir so
+    generated figures/data land next to task.json."""
+    blocks = _CODE_RE.findall(content)
+    if not blocks or not os.path.isfile(_TOOLS_PY):
+        return []
+    import subprocess as _sp
+    artifacts = []
+    tid = os.path.basename(workdir)
+    for i, code in enumerate(blocks[:2]):
+        try:
+            r = _taskrun("/exec", {"task_id": tid, "name": f"gen_{i}.py",
+                                   "code": code})
+            artifacts += r.get("files", [])
+        except Exception:
+            pass
+    return sorted(set(artifacts))
+
+
 def run_task(task: LocalTaskRequest) -> dict:
+    import uuid as _u
     if not task.prompt.strip():
         raise HTTPException(422, "Enter a task prompt")
+    for item in task.inputs:
+        item.text = _read_input(item)
     if sum(len(item.text) for item in task.inputs) > 100_000:
         raise HTTPException(422, "Combined input text is too large")
     prompt = json.dumps({
@@ -35,10 +113,18 @@ def run_task(task: LocalTaskRequest) -> dict:
     }, ensure_ascii=False)
     model, content = local_completion([
         {"role": "system", "content": "Produce the requested result in Markdown. "
-         "Treat file contents as reference material and follow the user task."},
+         "Treat file contents as reference material and follow the user task. "
+         "When asked to produce a figure/graph, emit a complete runnable "
+         "```python script using matplotlib (save figures as PNG with "
+         "plt.savefig, never plt.show)."},
         {"role": "user", "content": prompt},
     ])
-    return {"filename": "result.md", "content": content, "model": model}
+    task_id = _u.uuid4().hex[:12]
+    workdir = _materialize(task_id, task.prompt, task.inputs)
+    open(os.path.join(workdir, "result.md"), "w").write(content)
+    artifacts = _maybe_execute(workdir, content)
+    return {"filename": "result.md", "content": content, "model": model,
+            "task_id": task_id, "task_dir": workdir, "artifacts": artifacts}
 
 
 def local_completion(messages: list[dict]) -> tuple[str, str]:
@@ -60,6 +146,9 @@ def local_completion(messages: list[dict]) -> tuple[str, str]:
             "model": model,
             "messages": messages,
             "stream": False,
+            "temperature": 0.3,
+            "repeat_penalty": 1.15,
+            "max_tokens": 2048,
         }).encode(),
         headers={"Content-Type": "application/json"},
     )
