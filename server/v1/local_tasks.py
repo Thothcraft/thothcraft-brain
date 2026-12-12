@@ -70,6 +70,9 @@ def _materialize(task_id: str, prompt: str, inputs: list) -> str:
     import time as _t
     d = os.path.join(_TASK_ROOT, task_id)
     os.makedirs(d, exist_ok=True)
+    # Codex runs on the host as the desktop user; the container writes as
+    # uid 10001 — open the workdir so the agent can git-init/write inside.
+    os.chmod(d, 0o777)
     json.dump({"task_id": task_id, "prompt": prompt,
                "created_at": int(_t.time()),
                "inputs": [{"name": i.name, "path": i.path} for i in inputs]},
@@ -99,37 +102,55 @@ def _maybe_execute(workdir: str, content: str) -> list:
     return sorted(set(artifacts))
 
 
-def run_task(task: LocalTaskRequest) -> dict:
+def prepare_task(task: LocalTaskRequest) -> tuple[str, str]:
+    """Validate + create the workdir synchronously so the route can return
+    task_id immediately; the model work then runs off-request."""
     import uuid as _u
     if not task.prompt.strip():
         raise HTTPException(422, "Enter a task prompt")
-    for item in task.inputs:
-        item.text = _read_input(item)
-    if sum(len(item.text) for item in task.inputs) > 100_000:
-        raise HTTPException(422, "Combined input text is too large")
-    prompt = json.dumps({
-        "task": task.prompt,
-        "files": [{"filename": item.name, "content": item.text} for item in task.inputs],
-    }, ensure_ascii=False)
     task_id = _u.uuid4().hex[:12]
     workdir = _materialize(task_id, task.prompt, task.inputs)
-    content = None
+    return task_id, workdir
+
+
+def execute_task(task_id: str, workdir: str, task: LocalTaskRequest) -> dict:
+    """Blocking agent leg — runs off the request path (a codex turn can
+    take minutes; holding the request open idles the DB transaction)."""
     try:
-        content = _run_agent(task_id, workdir, task)
-        model = "gpt-oss:20b+codex"
-    except RuntimeError:
-        model, content = local_completion([
-            {"role": "system", "content": "Produce the requested result in Markdown. "
-             "Treat file contents as reference material and follow the user task. "
-             "When asked to produce a figure/graph, emit a complete runnable "
-             "```python script using matplotlib (save figures as PNG with "
-             "plt.savefig, never plt.show)."},
-            {"role": "user", "content": prompt},
-        ])
-    open(os.path.join(workdir, "result.md"), "w").write(content)
-    artifacts = _maybe_execute(workdir, content)
-    return {"filename": "result.md", "content": content, "model": model,
-            "task_id": task_id, "task_dir": workdir, "artifacts": artifacts}
+        for item in task.inputs:
+            item.text = _read_input(item)[:40_000]
+        prompt = json.dumps({
+            "task": task.prompt,
+            "files": [{"filename": item.name, "content": item.text}
+                      for item in task.inputs],
+        }, ensure_ascii=False)
+        try:
+            content = _run_agent(task_id, workdir, task)
+            model = "gpt-oss:20b+codex"
+        except RuntimeError:
+            model, content = local_completion([
+                {"role": "system", "content": "Produce the requested result in Markdown. "
+                 "Treat file contents as reference material and follow the user task. "
+                 "When asked to produce a figure/graph, emit a complete runnable "
+                 "```python script using matplotlib (save figures as PNG with "
+                 "plt.savefig, never plt.show)."},
+                {"role": "user", "content": prompt},
+            ])
+        open(os.path.join(workdir, "result.md"), "w").write(content)
+        artifacts = _maybe_execute(workdir, content)
+        json.dump({"task_id": task_id, "model": model, "artifacts": artifacts},
+                  open(os.path.join(workdir, "done.json"), "w"))
+        return {"filename": "result.md", "content": content, "model": model,
+                "task_id": task_id, "task_dir": workdir, "artifacts": artifacts}
+    except Exception as exc:
+        with open(os.path.join(workdir, "error.txt"), "w") as fh:
+            fh.write(f"{type(exc).__name__}: {exc}")
+        raise
+
+
+def run_task(task: LocalTaskRequest) -> dict:
+    task_id, workdir = prepare_task(task)
+    return execute_task(task_id, workdir, task)
 
 
 def _run_agent(task_id: str, workdir: str, task: "LocalTaskRequest") -> str:
@@ -141,15 +162,19 @@ def _run_agent(task_id: str, workdir: str, task: "LocalTaskRequest") -> str:
     if not url or not token:
         raise RuntimeError("codex unavailable")
     files = [{"name": i.name, "path": i.path} for i in task.inputs if i.path]
+    host_home = os.getenv("THOTH_HOST_HOME", "/home/gad")
+    tools_py = os.path.join(host_home, "Thothcraft/.venv-tools/bin/python")
     agent_prompt = "\n".join([
         "You are the thothcraft edge agent completing a user task.",
         f"Task: {task.prompt}",
         f"Input files (host paths, read them yourself): {json.dumps(files)}",
         "Rules: work inside your cwd (the task dir). Write and run whatever "
-        "code is needed (matplotlib/pypdf live in "
-        "~/Thothcraft/.venv-tools/bin/python — invoke that interpreter "
-        "explicitly). Produce the deliverable files, then finish with a "
-        "Markdown summary of what you made."])
+        f"code is needed (matplotlib/pypdf live in {tools_py} — invoke "
+        "that interpreter explicitly). Produce the deliverable files, then "
+        "finish with a Markdown summary of what you made.",
+        "Use absolute paths only — ~ does not resolve inside your sandbox.",
+        "Never wrap commands in 'bash -lc' or other login shells (they "
+        "reset cwd to HOME) — run commands directly or with 'bash -c'."])
     req = Request(url + "/complete",
                   data=json.dumps({
                       "prompt": agent_prompt, "background": False,
@@ -162,7 +187,7 @@ def _run_agent(task_id: str, workdir: str, task: "LocalTaskRequest") -> str:
                   }).encode(),
                   headers={"Authorization": f"Bearer {token}",
                            "Content-Type": "application/json"})
-    with build_opener(_NoRedirect(), ProxyHandler({})).open(req, timeout=620) as resp:
+    with build_opener(_NoRedirect(), ProxyHandler({})).open(req, timeout=1900) as resp:
         result = json.loads(resp.read())
     text = result.get("text")
     if not isinstance(text, str) or not text.strip():

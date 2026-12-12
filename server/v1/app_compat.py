@@ -38,7 +38,8 @@ from server.inference_auth import inference_call
 
 from .edge_timeline import daemon_activity
 from .local_activity import collect_activity
-from .local_tasks import LocalTaskRequest, local_completion, run_task
+from .local_tasks import (LocalTaskRequest, execute_task,
+                          local_completion, prepare_task)
 
 logger = logging.getLogger(__name__)
 
@@ -292,7 +293,12 @@ def _local_owner(user: User) -> bool:
 async def run_local_task(task: LocalTaskRequest, user: User = Depends(get_current_user)):
     if not _local_owner(user):
         raise HTTPException(404, "Local tasks are unavailable for this account")
-    return await asyncio.to_thread(run_task, task)
+    task_id, workdir = prepare_task(task)
+    # Agent turns take minutes — run off-request so the caller polls
+    # /status instead of holding a DB transaction open.
+    asyncio.get_running_loop().run_in_executor(
+        None, execute_task, task_id, workdir, task)
+    return {"task_id": task_id, "state": "running"}
 
 
 @router.get("/local-tasks/{task_id}/status")
@@ -321,8 +327,11 @@ async def local_task_status(task_id: str, user: User = Depends(get_current_user)
         _os.path.join(root, f), workdir)
         for root, _d, fs in _os.walk(workdir) for f in fs)
     done = _os.path.isfile(_os.path.join(workdir, "result.md"))
+    error = _os.path.isfile(_os.path.join(workdir, "error.txt"))
+    state = ("running" if busy else
+             "done" if done else "failed" if error else "unknown")
     return {"task_id": task_id,
-            "state": "running" if busy else ("done" if done else "unknown"),
+            "state": state,
             "activity": activity, "files": files}
 
 

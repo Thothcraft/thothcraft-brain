@@ -129,7 +129,7 @@ class Runner:
                 logger.warning("Ollama fallback postponed due to low available memory")
                 break
             try:
-                timeout = 300 if self.interactive == 0 else 120
+                timeout = 1800 if tools or self.interactive == 0 else 120
                 return await asyncio.wait_for(
                     self.turn(endpoint, prompt, effort, schema, cwd=cwd, tools=tools), timeout=timeout
                 )
@@ -278,6 +278,8 @@ class Runner:
             if message.get("method") and "item" in message["method"]:
                 pass
             if message.get("method") == "turn/completed":
+                logger.warning("turn status: %s",
+                               str(params.get("turn", {}))[:300])
                 if params["turn"]["status"] != "completed" or not answer:
                     raise RuntimeError("Codex returned no answer")
                 await self.request("thread/unsubscribe", {"threadId": thread_id})
@@ -294,10 +296,12 @@ class Runner:
         self.process = self.endpoint = None
 
 
-def tool_free_request(body):
+def tool_free_request(body, tools_allowed=False):
     request = json.loads(body)
     if not isinstance(request, dict):
         raise ValueError("Expected a Responses request object")
+    if tools_allowed:
+        return json.dumps(request, ensure_ascii=False).encode()
     for key in ("tools", "tool_choice", "parallel_tool_calls"):
         request.pop(key, None)
     return json.dumps(request, ensure_ascii=False).encode()
@@ -324,33 +328,38 @@ class ModelHandler(BaseHTTPRequestHandler):
         pass
 
     def setup(self):
-        self.request.settimeout(10)
+        self.request.settimeout(300)
         super().setup()
 
     def do_POST(self):
         token = self.headers.get("Authorization", "").encode()
         if not compare_digest(token, self.server.authorization):
+            logger.warning("bridge 401 path=%s", self.path)
             return self.send_error(401)
         endpoint = self.server.routes.get(self.path)
         if endpoint is None:
+            logger.warning("bridge 404 path=%s", self.path)
             return self.send_error(404)
         try:
             size = int(self.headers["Content-Length"])
             if not 0 < size <= MAX_MODEL_REQUEST:
+                logger.warning("bridge 413 size=%s", size)
                 return self.send_error(413)
             body = tool_free_request(self.rfile.read(size),
                                      self.server.tools_allowed)
         except (KeyError, ValueError, TypeError, OSError):
+            logger.warning("bridge 400 path=%s", self.path)
             return self.send_error(400)
         target = urlsplit(endpoint)
-        connection = HTTPConnection(target.hostname, target.port, timeout=70)
+        connection = HTTPConnection(target.hostname, target.port, timeout=300)
         try:
             connection.request("POST", target.path + "/responses", body, {
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream",
             })
             upstream = connection.getresponse()
-        except (HTTPException, OSError):
+        except (HTTPException, OSError) as exc:
+            logger.warning("bridge 502 upstream=%r", exc)
             connection.close()
             return self.send_error(502)
         try:
@@ -446,7 +455,7 @@ class Handler(BaseHTTPRequestHandler):
                 cwd=body.get("cwd"), tools=bool(body.get("tools"))),
             self.server.loop)
         try:
-            result = future.result(timeout=600)
+            result = future.result(timeout=1800)
         except Busy:
             return self.reply(409, {})
         except FutureTimeout:
