@@ -182,6 +182,9 @@ class Runner:
             "--disable", "request_permissions_tool", "--disable", "goals",
             "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
             "-c", "project_doc_max_bytes=0", "-c", "allow_login_shell=false",
+            # workspace-write otherwise sandboxes the network away — tasks that
+            # reach LAN peers (e.g. driving the Mac browser over ssh) need it.
+            "-c", "sandbox_workspace_write.network_access=true",
             "-c", 'model_provider="thoth-local"',
             "-c", 'model_providers.thoth-local.name="Thothcraft local"',
             "-c", f"model_providers.thoth-local.base_url={json.dumps(provider_url)}",

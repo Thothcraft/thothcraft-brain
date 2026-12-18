@@ -35,6 +35,10 @@ def owner(db: Session) -> User:
     account_id = os.getenv("THOTH_LOCAL_OWNER_ID")
     account = db.get(User, int(account_id)) if account_id and account_id.isdecimal() else None
     if account is None:
+        firebase_uid = os.getenv("THOTH_LOCAL_OWNER_FIREBASE_UID")
+        if firebase_uid:
+            account = db.query(User).filter(User.firebase_uid == firebase_uid).first()
+    if account is None:
         raise HTTPException(503, "Local owner is not enrolled")
     return account
 
@@ -107,7 +111,7 @@ class SessionRequest(BaseModel):
 @app.post("/v1/edge/session")
 def session(request: SessionRequest, response: Response, db: Session = Depends(get_db)):
     expected = os.getenv("THOTH_EDGE_ACCESS_KEY")
-    if not expected or os.getenv("FIREBASE_PROJECT_ID"):
+    if not expected:
         raise HTTPException(404, "Local key sign-in is disabled")
     if not hmac.compare_digest(expected.encode(), request.secret.encode()):
         raise HTTPException(401, "Invalid local access key")

@@ -14,6 +14,7 @@ class TaskInput(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     text: str = Field(default="", max_length=50_000)
     path: str = ""  # host path the brain reads itself (pdf/images/text)
+    endpoint: str = ""  # files_endpoint name — fetched over LAN into the task dir
 
 
 class LocalTaskRequest(BaseModel):
@@ -44,13 +45,14 @@ def _read_input(item: "TaskInput") -> str:
     pdftotext, everything else is read as text. Capped per file."""
     if item.text:
         return item.text
-    if not item.path:
+    if item.endpoint or not item.path:
         return ""
     import subprocess as _sp
     p = os.path.expanduser(item.path)
     if not os.path.isfile(p):
-        # host path inside the container: ~/X and /home/<u>/X -> /host/home
-        for alt in (re.sub(r"^/home/[^/]+", "/host/home", p),
+        # host path inside the container: /home/<u>/<dir>/X -> /host/<dir>/X
+        # (compose mounts each top-level host dir at /host/<dir>)
+        for alt in (re.sub(r"^/home/[^/]+", "/host", p),
                     re.sub(r"^~", "/host/home", p),
                     "/host/Downloads/" + os.path.basename(p)):
             if os.path.isfile(alt):
@@ -75,9 +77,45 @@ def _materialize(task_id: str, prompt: str, inputs: list) -> str:
     os.chmod(d, 0o777)
     json.dump({"task_id": task_id, "prompt": prompt,
                "created_at": int(_t.time()),
-               "inputs": [{"name": i.name, "path": i.path} for i in inputs]},
+               "inputs": [{"name": i.name, "path": i.path,
+                           "endpoint": getattr(i, "endpoint", "")}
+                          for i in inputs]},
               open(os.path.join(d, "task.json"), "w"), indent=2)
     return d
+
+
+def _fetch_endpoint_input(workdir: str, user_id: int, item: "TaskInput") -> str:
+    """Pull an input from a published device file endpoint over the LAN and
+    stage it under <workdir>/inputs/<name> for the agent. Returns the staged
+    relative path."""
+    from sqlalchemy import text as _text
+    from server.db import SessionLocal
+    from server.v1.app_compat import _proxy_files
+    db = SessionLocal()
+    try:
+        row = db.execute(_text(
+            "SELECT body FROM app_doc WHERE user_id = :u "
+            "AND kind = 'files_endpoint' AND doc_id = :d"),
+            {"u": user_id, "d": item.endpoint}).fetchone()
+    finally:
+        db.close()
+    if not row or not row[0]:
+        raise HTTPException(422, f"Unknown files endpoint: {item.endpoint}")
+    endpoint = json.loads(row[0])
+    remote = item.path or item.name
+    from urllib.parse import quote
+    status, payload, _ct = _proxy_files(
+        item.endpoint, "files/read", "GET",
+        f"path={quote(remote)}", b"", endpoint)
+    if status != 200:
+        raise HTTPException(422, f"Endpoint {item.endpoint} could not read {remote}")
+    target_dir = os.path.join(workdir, "inputs")
+    os.makedirs(target_dir, exist_ok=True)
+    os.chmod(target_dir, 0o777)
+    rel = os.path.join("inputs", os.path.basename(remote))
+    with open(os.path.join(workdir, rel), "wb") as fh:
+        fh.write(payload)
+    return rel
 
 
 _CODE_RE = __import__("re").compile(r"```python\n(.*?)```", __import__("re").S)
@@ -113,12 +151,16 @@ def prepare_task(task: LocalTaskRequest) -> tuple[str, str]:
     return task_id, workdir
 
 
-def execute_task(task_id: str, workdir: str, task: LocalTaskRequest) -> dict:
+def execute_task(task_id: str, workdir: str, task: LocalTaskRequest,
+                 user_id: int = 0) -> dict:
     """Blocking agent leg — runs off the request path (a codex turn can
     take minutes; holding the request open idles the DB transaction)."""
     try:
         for item in task.inputs:
-            item.text = _read_input(item)[:40_000]
+            if item.endpoint:
+                _fetch_endpoint_input(workdir, user_id, item)
+            else:
+                item.text = _read_input(item)[:40_000]
         prompt = json.dumps({
             "task": task.prompt,
             "files": [{"filename": item.name, "content": item.text}
@@ -148,9 +190,9 @@ def execute_task(task_id: str, workdir: str, task: LocalTaskRequest) -> dict:
         raise
 
 
-def run_task(task: LocalTaskRequest) -> dict:
+def run_task(task: LocalTaskRequest, user_id: int = 0) -> dict:
     task_id, workdir = prepare_task(task)
-    return execute_task(task_id, workdir, task)
+    return execute_task(task_id, workdir, task, user_id)
 
 
 def _run_agent(task_id: str, workdir: str, task: "LocalTaskRequest") -> str:
@@ -162,12 +204,18 @@ def _run_agent(task_id: str, workdir: str, task: "LocalTaskRequest") -> str:
     if not url or not token:
         raise RuntimeError("codex unavailable")
     files = [{"name": i.name, "path": i.path} for i in task.inputs if i.path]
+    named = [i.name for i in task.inputs if not i.path and i.name]
     host_home = os.getenv("THOTH_HOST_HOME", "/home/gad")
     tools_py = os.path.join(host_home, "Thothcraft/.venv-tools/bin/python")
     agent_prompt = "\n".join([
         "You are the thothcraft edge agent completing a user task.",
         f"Task: {task.prompt}",
         f"Input files (host paths, read them yourself): {json.dumps(files)}",
+        (f"Named inputs to locate yourself — find them under {host_home} "
+         f"(e.g. `find {host_home} -name '<name>'`, check Downloads/Desktop "
+         f"first): {json.dumps(named)}") if named else "",
+        ("Inputs fetched from remote device file servers are already "
+         "staged under ./inputs/ in your cwd — read them there. "),
         "Rules: work inside your cwd (the task dir). Write and run whatever "
         f"code is needed (matplotlib/pypdf live in {tools_py} — invoke "
         "that interpreter explicitly). Produce the deliverable files, then "

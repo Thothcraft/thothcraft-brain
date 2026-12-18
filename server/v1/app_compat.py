@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import (APIRouter, BackgroundTasks, Body, Depends, File, Header,
                      HTTPException, Query, Request, UploadFile)
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import desc, text
 from sqlalchemy.orm import Session
 
@@ -297,8 +298,66 @@ async def run_local_task(task: LocalTaskRequest, user: User = Depends(get_curren
     # Agent turns take minutes — run off-request so the caller polls
     # /status instead of holding a DB transaction open.
     asyncio.get_running_loop().run_in_executor(
-        None, execute_task, task_id, workdir, task)
+        None, execute_task, task_id, workdir, task, user.userId)
     return {"task_id": task_id, "state": "running"}
+
+
+@router.get("/local-tasks")
+async def local_task_list(user: User = Depends(get_current_user)):
+    """Task cards for every client (desktop/macOS/phone): enumerate the
+    on-host task dirs, newest first."""
+    import os as _os
+    if not _local_owner(user):
+        raise HTTPException(404, "Local tasks are unavailable for this account")
+    root = _os.path.join(_os.getenv("THOTH_TASK_DIR", "/host/Thothcraft/tasks"))
+    tasks = []
+    if _os.path.isdir(root):
+        for entry in _os.listdir(root):
+            workdir = _os.path.join(root, entry)
+            meta_path = _os.path.join(workdir, "task.json")
+            if not _os.path.isfile(meta_path):
+                continue
+            try:
+                meta = json.load(open(meta_path))
+            except (OSError, ValueError):
+                meta = {}
+            files = sorted(_os.path.relpath(
+                _os.path.join(r, f), workdir)
+                for r, _d, fs in _os.walk(workdir) for f in fs)
+            done = "result.md" in files
+            error = "error.txt" in files
+            try:
+                detail = json.load(
+                    open(_os.path.join(workdir, "done.json")))
+            except (OSError, ValueError):
+                detail = {}
+            tasks.append({
+                "task_id": entry,
+                "prompt": meta.get("prompt", ""),
+                "created_at": meta.get("created_at", 0),
+                "inputs": meta.get("inputs", []),
+                "state": "done" if done else ("failed" if error else "running"),
+                "model": detail.get("model", ""),
+                "files": files,
+            })
+    tasks.sort(key=lambda t: t.get("created_at", 0), reverse=True)
+    return {"tasks": tasks[:50]}
+
+
+@router.get("/local-tasks/{task_id}/file")
+async def local_task_file(task_id: str, path: str,
+                          user: User = Depends(get_current_user)):
+    """Stream one artifact from a task dir (result.md, PNGs, scripts)."""
+    import os as _os
+    from fastapi.responses import FileResponse
+    if not _local_owner(user):
+        raise HTTPException(404, "Local tasks are unavailable for this account")
+    root = _os.path.join(_os.getenv("THOTH_TASK_DIR", "/host/Thothcraft/tasks"))
+    workdir = _os.path.realpath(_os.path.join(root, task_id))
+    target = _os.path.realpath(_os.path.join(workdir, path))
+    if not target.startswith(workdir + _os.sep) or not _os.path.isfile(target):
+        raise HTTPException(404, "Unknown task file")
+    return FileResponse(target)
 
 
 @router.get("/local-tasks/{task_id}/status")
@@ -333,6 +392,130 @@ async def local_task_status(task_id: str, user: User = Depends(get_current_user)
     return {"task_id": task_id,
             "state": state,
             "activity": activity, "files": files}
+
+
+# -- browser jobs ---------------------------------------------------------------
+# A companion extension claims these and runs them inside the user's real
+# browser (its own session, no ssh/agent-side browser). The local-tasks agent
+# uses them as its browser tool.
+
+class BrowserJobRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=4000)
+    ops: list[dict] = Field(default_factory=list, max_length=8)
+
+
+_BROWSER_JOB_STALE_S = 120
+
+
+def _browser_job(db: Session, user: User, job_id: str) -> dict:
+    return _get(db, user, "browser_job", job_id)
+
+
+@router.post("/browser-jobs")
+async def create_browser_job(job: BrowserJobRequest,
+                             user: User = Depends(get_current_user),
+                             db: Session = Depends(get_db)):
+    if not _local_owner(user):
+        raise HTTPException(404, "Browser jobs are unavailable for this account")
+    from urllib.parse import urlsplit as _urlsplit
+    if _urlsplit(job.url).scheme not in ("http", "https"):
+        raise HTTPException(422, "Only http(s) URLs are browsable")
+    doc = _put(db, user, "browser_job", {
+        "url": job.url,
+        "ops": job.ops or [{"op": "goto", "url": job.url},
+                           {"op": "extract_text"}],
+        "state": "pending",
+        "claimed_by": None,
+        "claimed_at": None,
+        "finished_at": None,
+        "result": None,
+    })
+    return {"job_id": doc["id"], "state": doc["state"]}
+
+
+@router.get("/browser-jobs/next")
+async def next_browser_job(wait: int = Query(25, ge=0, le=60),
+                           device: str = Query("chrome"),
+                           user: User = Depends(get_current_user),
+                           db: Session = Depends(get_db)):
+    """Claim the oldest pending job for this account. Long-polls up to
+    ``wait`` seconds; ``{"job": null}`` means nothing queued."""
+    if not _local_owner(user):
+        raise HTTPException(404, "Browser jobs are unavailable for this account")
+    deadline = asyncio.get_running_loop().time() + wait
+    while True:
+        rows = db.execute(text(
+            "SELECT doc_id, body FROM app_doc WHERE user_id = :u "
+            "AND kind = 'browser_job'"),
+            {"u": user.userId}).fetchall()
+        stale_before = _now_dt() - timedelta(seconds=_BROWSER_JOB_STALE_S)
+        pick = None
+        for doc_id, body in rows:
+            try:
+                doc = json.loads(body)
+            except (TypeError, ValueError):
+                continue
+            if doc.get("state") == "pending":
+                pick = pick or (doc_id, doc)
+                if doc.get("created_at", "") < (pick[1].get("created_at", "")):
+                    pick = (doc_id, doc)
+            elif (doc.get("state") == "claimed" and doc.get("claimed_at")
+                  and _parse_ts(doc["claimed_at"]) < stale_before):
+                doc["state"] = "pending"   # claimed but never finished — retry
+                doc["claimed_at"] = None
+                _put(db, user, "browser_job", doc)
+        if pick:
+            doc_id, doc = pick
+            doc.update({"state": "claimed", "claimed_by": device,
+                        "claimed_at": _now()})
+            _put(db, user, "browser_job", doc)
+            return {"job": doc}
+        if asyncio.get_running_loop().time() >= deadline:
+            return {"job": None}
+        await asyncio.sleep(1)
+
+
+@router.post("/browser-jobs/{job_id}/result")
+async def finish_browser_job(job_id: str, result: dict = Body(...),
+                             user: User = Depends(get_current_user),
+                             db: Session = Depends(get_db)):
+    if not _local_owner(user):
+        raise HTTPException(404, "Browser jobs are unavailable for this account")
+    doc = _browser_job(db, user, job_id)
+    doc.update({
+        "state": "done" if result.get("ok") else "error",
+        "finished_at": _now(),
+        "result": {
+            "ok": bool(result.get("ok")),
+            "url": str(result.get("url") or "")[:4000],
+            "title": str(result.get("title") or "")[:1000],
+            "text": str(result.get("text") or "")[:200_000],
+            "error": str(result.get("error") or "")[:2000],
+        },
+    })
+    _put(db, user, "browser_job", doc)
+    return {"status": "ok"}
+
+
+@router.get("/browser-jobs/{job_id}")
+async def get_browser_job(job_id: str,
+                          user: User = Depends(get_current_user),
+                          db: Session = Depends(get_db)):
+    if not _local_owner(user):
+        raise HTTPException(404, "Browser jobs are unavailable for this account")
+    doc = _browser_job(db, user, job_id)
+    return {"job": doc}
+
+
+def _now_dt() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_ts(value: str) -> datetime:
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return datetime.min.replace(tzinfo=timezone.utc)
 
 
 # -- memories (v3 namespace) -----------------------------------------------------
