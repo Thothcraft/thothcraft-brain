@@ -132,6 +132,34 @@ def edge_account(user: User = Depends(local_owner)):
     return {"username": user.username, "email": user.email}
 
 
+@app.get("/v1/edge/pairing-code")
+def pairing_code():
+    """LAN-scoped onboarding bootstrap for headless edge Brains.
+
+    The cloud uplink writes its current 8-character claim code to the shared
+    data volume. The app reads it over the local network during onboarding and
+    pre-fills the claim — no display, no typing. The code rotates every
+    ~10 minutes until the owner claims it; once paired this endpoint reports
+    only the device id (the code is gone). LAN-reachable only by deployment —
+    never expose this port publicly.
+    """
+    try:
+        text = Path("/data/pairing-code.txt").read_text()
+    except OSError:
+        return {"paired": False, "device_id": None, "code": None}
+    device_id = code = None
+    paired = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.lower().startswith("device:"):
+            device_id = s.split(":", 1)[1].strip()
+        elif s.lower().startswith("code:"):
+            code = s.split(":", 1)[1].strip()
+        elif s.lower().startswith("paired"):
+            paired = True
+    return {"paired": paired, "device_id": device_id, "code": code}
+
+
 @app.get("/v1/local/compute-link")
 def compute_link(user: User = Depends(local_owner)):
     """Sense+compute link state written by the thoth-brainlink daemon:
