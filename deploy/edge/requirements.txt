@@ -19,3 +19,4 @@ google-auth>=2,<3
 faster-whisper>=1.2,<2
 opuslib>=3.0,<4
 Pillow>=11,<13
+zeroconf>=0.131,<1

@@ -57,6 +57,76 @@ PAIRING_POLL_S = 3.0
 SESSION_TTL_S = 10 * 3600        # re-mint the 12h local session well early
 REQUEST_TIMEOUT_S = 25           # under the cloud's NODE_API_TIMEOUT_S (30s)
 BACKOFF_MAX_S = 60.0
+MDNS_PORT = int(os.getenv("THOTH_MDNS_PORT", os.getenv("THOTH_EDGE_PORT", "18000")))
+
+
+# ---------------------------------------------------------------------------
+# mDNS advertisement — the app finds headless brains on the LAN without the
+# user ever typing an IP. The TXT record carries the pairing state, so a
+# browsing app learns device_id + current claim code in one shot.
+# ---------------------------------------------------------------------------
+
+class _MdnsAdvertiser:
+    SERVICE = "_thothcraft._tcp.local."
+
+    def __init__(self) -> None:
+        self._zc = None
+        self._info = None
+        try:
+            from zeroconf import IPVersion, ServiceInfo, Zeroconf  # noqa
+            from zeroconf.asyncio import AsyncZeroconf
+            self._ok = True
+        except ImportError:
+            self._ok = False
+
+    @property
+    def enabled(self) -> bool:
+        return self._ok and os.getenv("THOTH_MDNS", "1") != "0"
+
+    async def start(self) -> None:
+        if not self.enabled:
+            logger.info("[uplink] mDNS disabled or zeroconf missing")
+            return
+        from zeroconf import IPVersion, ServiceInfo
+        from zeroconf.asyncio import AsyncZeroconf
+        self._zc = AsyncZeroconf(ip_version=IPVersion.V4Only)
+        host = socket.gethostname().split(".")[0] or "thoth-edge"
+        self._host = host
+        self._ServiceInfo = ServiceInfo
+        await self._publish()
+
+    async def _publish(self, code: Optional[str] = None,
+                       device_id: Optional[str] = None,
+                       paired: bool = False) -> None:
+        if self._zc is None:
+            return
+        name = f"{DEVICE_NAME}.{self.SERVICE}"
+        props = {
+            "device_id": device_id or "",
+            "paired": "1" if paired else "0",
+            "code": code or "",
+            "v": "1",
+        }
+        info = self._ServiceInfo(
+            self.SERVICE, name, port=MDNS_PORT,
+            properties=props, server=f"{self._host}.local.")
+        if self._info is not None:
+            await self._zc.async_unregister_service(self._info)
+        try:
+            await self._zc.async_register_service(info, allow_name_change=True)
+        except Exception as exc:
+            logger.warning("[uplink] mDNS register failed: %s", exc)
+            return
+        self._info = info
+        logger.info("[uplink] mDNS %s → :%d %s", name, MDNS_PORT, props)
+
+    async def stop(self) -> None:
+        if self._zc is not None:
+            if self._info is not None:
+                await self._zc.async_unregister_service(self._info)
+            await self._zc.async_close()
+            self._zc = None
+            self._info = None
 
 
 def _load_state() -> Dict[str, Any]:
@@ -111,6 +181,7 @@ def _start_pairing(state: Dict[str, Any]) -> Dict[str, Any]:
     })
     state["device_id"] = resp["device_id"]
     state["pairing_secret"] = resp["pairing_secret"]
+    state["last_code"] = resp["code"]
     state.pop("access_token", None)
     _save_state(state)
     _publish_code(
@@ -118,12 +189,17 @@ def _start_pairing(state: Dict[str, Any]) -> Dict[str, Any]:
     return state
 
 
-async def _ensure_pairing(state: Dict[str, Any]) -> Dict[str, Any]:
+async def _ensure_pairing(state: Dict[str, Any],
+                          mdns: "_MdnsAdvertiser") -> Dict[str, Any]:
     """Resolve a device JWT — resuming a pending pairing when possible."""
     if state.get("access_token") and state.get("device_id"):
         return state
     if not state.get("pairing_secret"):
         state = _start_pairing(state)
+    # Advertise the live claim code (fresh or resumed) — the app's onboarding
+    # browser reads it straight off the LAN, no display needed.
+    await mdns._publish(
+        code=state.get("last_code"), device_id=state.get("device_id"))
     while True:
         try:
             resp = await asyncio.to_thread(
@@ -140,11 +216,15 @@ async def _ensure_pairing(state: Dict[str, Any]) -> Dict[str, Any]:
             logger.info("[uplink] pairing session gone; starting a new one")
             state.pop("pairing_secret", None)
             state = _start_pairing(state)
+            await mdns._publish(
+                code=state.get("last_code"), device_id=state.get("device_id"))
             continue
         if resp.status_code == 410:
             logger.info("[uplink] pairing code expired; starting a new one")
             state.pop("pairing_secret", None)
             state = _start_pairing(state)
+            await mdns._publish(
+                code=state.get("last_code"), device_id=state.get("device_id"))
             continue
         if resp.status_code >= 500:
             logger.warning("[uplink] pairing status %s; retrying",
@@ -168,6 +248,7 @@ async def _ensure_pairing(state: Dict[str, Any]) -> Dict[str, Any]:
                 pass
             logger.info("[uplink] paired as %s (%s)",
                         doc.get("device_name"), state["device_id"])
+            await mdns._publish(device_id=state["device_id"], paired=True)
             return state
         await asyncio.sleep(PAIRING_POLL_S)
 
@@ -297,10 +378,15 @@ async def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s")
     state = _load_state()
-    while True:
-        state = await _ensure_pairing(state)
-        await _tunnel_loop(state)
-        # Re-enter pairing after a dropped credential.
+    mdns = _MdnsAdvertiser()
+    await mdns.start()
+    try:
+        while True:
+            state = await _ensure_pairing(state, mdns)
+            await _tunnel_loop(state)
+            # Re-enter pairing after a dropped credential.
+    finally:
+        await mdns.stop()
 
 
 if __name__ == "__main__":

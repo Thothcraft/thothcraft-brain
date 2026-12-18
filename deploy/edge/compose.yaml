@@ -102,20 +102,23 @@ services:
   uplink:
     # Edge Brain → cloud tunnel: pairs this Brain with the owner's account and
     # serves the local API through the cloud node channel so the app reaches it
-    # from any network. Pairing code lands in the shared `data` volume.
+    # from any network. Host networking: mDNS discovery (_thothcraft._tcp) has
+    # to multicast onto the LAN, which the docker bridge can't do.
     build:
       context: ../..
       dockerfile: deploy/edge/Dockerfile
     restart: unless-stopped
+    network_mode: host
     depends_on:
       brain:
         condition: service_healthy
     command: ["python", "-m", "server.edge_uplink"]
     environment:
       THOTH_CLOUD_URL: ${THOTH_CLOUD_URL:-https://api.thothcraft.com}
-      THOTH_EDGE_LOCAL_URL: http://brain:8000
+      THOTH_EDGE_LOCAL_URL: http://127.0.0.1:${THOTH_EDGE_PORT:-18000}
       THOTH_EDGE_ACCESS_KEY: ${THOTH_EDGE_ACCESS_KEY:-}
       THOTH_DEVICE_NAME: ${THOTH_DEVICE_NAME:-}
+      THOTH_MDNS_PORT: ${THOTH_EDGE_PORT:-18000}
       THOTH_UPLINK_STATE: /data/uplink-state.json
       THOTH_PAIRING_CODE_FILE: /data/pairing-code.txt
     volumes:
