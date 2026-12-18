@@ -59,6 +59,11 @@ services:
         target: /models
         read_only: true
       - type: bind
+        # thoth-brainlink daemon state — room-node commissioning link.
+        source: ${THOTH_BRAINLINK_DIR:-~/.local/state/thothcraft}
+        target: /var/lib/thothcraft
+        read_only: true
+      - type: bind
         source: ${THOTH_HOST_DATA:-~/Thothcraft}
         target: /host/Thothcraft
       - type: bind
