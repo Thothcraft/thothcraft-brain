@@ -4,9 +4,10 @@ import asyncio
 import hmac
 import logging
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -201,6 +202,27 @@ async def bounded_body(request: Request, limit: int) -> bytes:
     return bytes(body)
 
 
+def _capture_dir(user: User, *parts: str) -> Path:
+    return Path(os.getenv("THOTH_CAPTURE_DIR", "/data/captures")) / str(user.userId) / Path(*parts)
+
+
+def _prune_audio(user: User) -> None:
+    """Keep raw recordings for THOTH_AUDIO_RETENTION_DAYS (default 7)."""
+    try:
+        days = int(os.getenv("THOTH_AUDIO_RETENTION_DAYS", "7"))
+    except ValueError:
+        days = 7
+    if days <= 0:
+        return
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    for path in _capture_dir(user, "audio").glob("*.wav"):
+        try:
+            if datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc) < cutoff:
+                path.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
 @app.post("/v1/edge/transcribe")
 async def transcribe(
     request: Request, user: User = Depends(local_owner), db: Session = Depends(get_db)
@@ -225,14 +247,31 @@ async def transcribe(
     if not content:
         return {"text": "", "conversation_id": None}
     stamp = _now()
+    device_name = str(request.query_params.get("device") or "Desktop")[:80]
     conversation = _put(db, user, "conversation", {
         "source": "device_sync", "started_at": stamp, "finished_at": stamp, "status": "completed",
         "transcript_segments": segments, "structured": {
-            "title": "Desktop recording", "overview": " ".join(segment.get("text", "") for segment in segments)[:400],
+            "title": f"{device_name} recording", "overview": " ".join(segment.get("text", "") for segment in segments)[:400],
             "category": "other", "emoji": "", "action_items": [], "events": [],
         },
     })
+    # Retain the raw capture alongside the transcript so clients can play it
+    # back later — GET /v1/edge/audio/{conversation_id}.
+    directory = _capture_dir(user, "audio")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (directory / f"{conversation['id']}.wav").write_bytes(body)
+    await asyncio.to_thread(_prune_audio, user)
     return {"text": content, "conversation_id": conversation["id"]}
+
+
+@app.get("/v1/edge/audio/{capture_id}")
+def audio_capture(capture_id: str, user: User = Depends(local_owner)):
+    if not re.fullmatch(r"[0-9a-zA-Z_-]{1,80}", capture_id):
+        raise HTTPException(404, "Recording not found")
+    path = _capture_dir(user, "audio") / f"{capture_id}.wav"
+    if not path.is_file():
+        raise HTTPException(404, "Recording not found")
+    return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
 class SpeechRequest(BaseModel):

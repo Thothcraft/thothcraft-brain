@@ -37,6 +37,27 @@ def clock():
     return datetime.now(timezone.utc)
 
 
+def _retention_days() -> int:
+    try:
+        return max(0, int(os.getenv("THOTH_TIMELINE_RETENTION_DAYS", "30")))
+    except ValueError:
+        return 30
+
+
+def prune_retention():
+    """Drop timeline rows older than the retention window. Runs on the
+    collector's hourly cadence — the raw audio files use the same clock on
+    the edge side (see edge._prune_audio)."""
+    days = _retention_days()
+    if days <= 0:
+        return
+    cutoff = clock() - timedelta(days=days)
+    with SessionLocal.begin() as db:
+        db.execute(delete(ObservationRow).where(ObservationRow.minute < cutoff))
+        db.execute(delete(Minute).where(Minute.minute < cutoff))
+        db.execute(delete(Report).where(Report.start < cutoff))
+
+
 def owner_column():
     return Column(Integer, ForeignKey("user_account.user_id", ondelete="CASCADE"), primary_key=True)
 
@@ -515,8 +536,12 @@ async def collect_forever():
         await asyncio.to_thread(backfill_legacy)
     except Exception:
         logger.exception("Edge timeline legacy backfill failed")
+    last_prune = 0.0
     while True:
         try:
+            if clock().timestamp() - last_prune > 3600:
+                await asyncio.to_thread(prune_retention)
+                last_prune = clock().timestamp()
             raw, sources = await collect_activity(clock() - timedelta(hours=1))
             events = []
             for item in raw:
