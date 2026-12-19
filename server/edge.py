@@ -178,6 +178,7 @@ def compute_link(user: User = Depends(local_owner)):
     if doc is None:
         doc = {"state": {"state": "unprovisioned"}, "sense": {}}
     sense = doc.get("sense") or {}
+    seen = doc.get("seen") if isinstance(doc.get("seen"), list) else []
     return {
         "state": (doc.get("state") or {}).get("state", "unprovisioned"),
         "ip": (doc.get("state") or {}).get("ip"),
@@ -188,6 +189,10 @@ def compute_link(user: User = Depends(local_owner)):
             "port": sense.get("port"),
             "linked": bool(sense),
         },
+        # thoth devices discovered advertising nearby (observer role) —
+        # a room node appears here the instant it's on-air, before the
+        # commissioning link forms.
+        "seen": seen[:20],
     }
 
 

@@ -106,6 +106,13 @@ class Brainlink:
     """State machine + file persistence. Thread-safe enough for the
     single dbus writer + reader loop."""
 
+    # BLE names the observer matches — room nodes advertise
+    # ``thothcraft-room1-<id6>``, unprovisioned nodes ``thoth-setup-*``,
+    # wearables ``thothcraft-watch-*`` etc. The a0630100 service uuid in
+    # an advert marks a commissioning-capable node.
+    SEEN_PREFIXES = ("thothcraft-", "thoth-setup-", "thoth-")
+    SEEN_SERVICE = SVC_UUID
+
     def __init__(self) -> None:
         saved = _load_state()
         sense = saved.get("sense") if isinstance(saved.get("sense"), dict) else None
@@ -116,6 +123,9 @@ class Brainlink:
         # already established; failing that, we wait for a write.
         self.state: str = "online" if state == "online" and sense else "unprovisioned"
         self.fail_reason: Optional[str] = None
+        # Observer role: thoth devices seen advertising nearby. addr ->
+        # {name, rssi, last_seen} — surfaced via compute-link as "seen".
+        self.seen: Dict[str, Dict[str, Any]] = {}
 
     def status(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"state": self.state, "ip": _lan_ip()}
@@ -126,12 +136,31 @@ class Brainlink:
     def node_info(self) -> Dict[str, Any]:
         return {"ip": _lan_ip(), "port": API_PORT, "device_id": DEVICE_ID}
 
+    def note_seen(self, addr: str, name: Optional[str], rssi: Any) -> None:
+        if not addr:
+            return
+        rec = self.seen.setdefault(addr, {})
+        if name:
+            rec["name"] = name
+        if isinstance(rssi, int):
+            rec["rssi"] = rssi
+        rec["last_seen"] = time.time()
+
+    def seen_list(self) -> List[Dict[str, Any]]:
+        out = []
+        for addr, rec in self.seen.items():
+            row = {"addr": addr, **rec}
+            row["age_s"] = int(time.time() - rec.get("last_seen", 0))
+            out.append(row)
+        return sorted(out, key=lambda r: r["age_s"])
+
     def persist(self) -> None:
         try:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
             STATE_FILE.write_text(json.dumps({
                 "state": {"state": self.state, "ip": _lan_ip()},
                 "sense": self.sense,
+                "seen": self.seen_list(),
                 "updated_at": time.time(),
             }))
         except Exception as exc:
@@ -427,6 +456,71 @@ class GattApp:
         if reply.message_type.name == "ERROR":
             raise RuntimeError(f"LEAdvertisingManager1: {reply.body}")
         log.info("brainlink advertising as %s (device %s)", ADV_NAME, DEVICE_ID)
+        await self._start_observer(adapter)
+
+    # -- observer role -----------------------------------------------------------
+    # Watch-modeled discovery: BlueZ's InterfacesAdded/PropertiesChanged
+    # fire for every advert; we record thoth-named (or a0630100-carrying)
+    # devices so a room node is "discovered" the moment it's on-air —
+    # before any central link or commissioning write.
+    async def _start_observer(self, adapter: str) -> None:
+        from dbus_next import Message, Variant
+
+        bus = self._bus
+
+        def _on_message(msg):
+            if msg.message_type.name != "SIGNAL":
+                return
+            try:
+                if msg.member == "InterfacesAdded":
+                    _handle(msg.body[1])
+                elif (msg.member == "PropertiesChanged"
+                      and msg.body and msg.body[0] == "org.bluez.Device1"):
+                    _handle(msg.body[1])
+            except Exception:
+                return
+
+        def _handle(props: Dict[str, Any]) -> None:
+            dev = props.get("org.bluez.Device1") or props
+            name = dev.get("Name")
+            name = name.value if hasattr(name, "value") else name
+            addr = dev.get("Address")
+            addr = addr.value if hasattr(addr, "value") else addr
+            rssi = dev.get("RSSI")
+            rssi = rssi.value if hasattr(rssi, "value") else rssi
+            uuids = dev.get("ServiceUUIDs") or dev.get("UUIDs") or []
+            uuids = [u.value if hasattr(u, "value") else u for u in uuids]
+            low = (name or "").lower()
+            hit = (any(low.startswith(p) for p in
+                       ("thothcraft-", "thoth-setup-", "thoth-"))
+                   or SVC_UUID in [str(u).lower() for u in uuids])
+            if hit and addr:
+                first = addr not in self.link.seen
+                self.link.note_seen(addr, name, rssi)
+                if first:
+                    log.info("thoth device discovered: %s (%s)", name, addr)
+                    self.link.persist()
+
+        bus.add_message_handler(_on_message)
+        try:
+            await bus.call(Message(
+                destination=BLUEZ, path=f"/org/bluez/{adapter}",
+                interface="org.bluez.Adapter1", member="SetDiscoveryFilter",
+                signature="a{sv}",
+                body=[{"Transport": Variant("s", "le"),
+                       "DuplicateData": Variant("b", True)}]))
+        except Exception as exc:
+            log.debug("SetDiscoveryFilter failed: %s", exc)
+        try:
+            reply = await bus.call(Message(
+                destination=BLUEZ, path=f"/org/bluez/{adapter}",
+                interface="org.bluez.Adapter1", member="StartDiscovery"))
+            if reply and reply.message_type.name == "ERROR":
+                log.info("StartDiscovery failed: %s", reply.body)
+            else:
+                log.info("observer: scanning for thoth devices")
+        except Exception as exc:
+            log.info("StartDiscovery failed: %s", exc)
 
 
 async def main() -> None:
