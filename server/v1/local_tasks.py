@@ -190,6 +190,12 @@ def execute_task(task_id: str, workdir: str, task: LocalTaskRequest,
         raise
 
 
+def schedule_user_task(user, task):
+    from server.thoth.gateway import authorized
+    rt = authorized(user, "thoth:delegate")
+    return rt.scheduler.enqueue("coding", task.prompt, "local-tasks", task=task)
+
+
 def run_task(task: LocalTaskRequest, user_id: int = 0) -> dict:
     task_id, workdir = prepare_task(task)
     return execute_task(task_id, workdir, task, user_id)

@@ -294,6 +294,9 @@ def _local_owner(user: User) -> bool:
 async def run_local_task(task: LocalTaskRequest, user: User = Depends(get_current_user)):
     if not _local_owner(user):
         raise HTTPException(404, "Local tasks are unavailable for this account")
+    if os.getenv("BRAIN_PROFILE") == "edge":
+        from .local_tasks import schedule_user_task
+        return schedule_user_task(user, task)
     task_id, workdir = prepare_task(task)
     # Agent turns take minutes — run off-request so the caller polls
     # /status instead of holding a DB transaction open.
@@ -309,6 +312,11 @@ async def local_task_list(user: User = Depends(get_current_user)):
     import os as _os
     if not _local_owner(user):
         raise HTTPException(404, "Local tasks are unavailable for this account")
+    runs = {}
+    if os.getenv("BRAIN_PROFILE") == "edge":
+        from server.thoth.gateway import authorized
+        rt = authorized(user, "thoth:read")
+        runs = {r["id"]: r["status"] for r in rt.store.runs()}
     root = _os.path.join(_os.getenv("THOTH_TASK_DIR", "/host/Thothcraft/tasks"))
     tasks = []
     if _os.path.isdir(root):
@@ -336,7 +344,7 @@ async def local_task_list(user: User = Depends(get_current_user)):
                 "prompt": meta.get("prompt", ""),
                 "created_at": meta.get("created_at", 0),
                 "inputs": meta.get("inputs", []),
-                "state": "done" if done else ("failed" if error else "running"),
+                "state": runs.get(entry, "done" if done else ("failed" if error else "unknown")),
                 "model": detail.get("model", ""),
                 "files": files,
             })
@@ -353,7 +361,12 @@ async def local_task_file(task_id: str, path: str,
     if not _local_owner(user):
         raise HTTPException(404, "Local tasks are unavailable for this account")
     root = _os.path.join(_os.getenv("THOTH_TASK_DIR", "/host/Thothcraft/tasks"))
+    if os.getenv("BRAIN_PROFILE") == "edge":
+        from server.thoth.gateway import authorized
+        authorized(user, "thoth:read")
     workdir = _os.path.realpath(_os.path.join(root, task_id))
+    if not workdir.startswith(_os.path.realpath(root) + _os.sep):
+        raise HTTPException(404, "Unknown task")
     target = _os.path.realpath(_os.path.join(workdir, path))
     if not target.startswith(workdir + _os.sep) or not _os.path.isfile(target):
         raise HTTPException(404, "Unknown task file")
@@ -368,8 +381,15 @@ async def local_task_status(task_id: str, user: User = Depends(get_current_user)
     import urllib.request as _u
     if not _local_owner(user):
         raise HTTPException(404, "Local tasks are unavailable for this account")
-    workdir = _os.path.join(
-        _os.getenv("THOTH_TASK_DIR", "/host/Thothcraft/tasks"), task_id)
+    run = None
+    if os.getenv("BRAIN_PROFILE") == "edge":
+        from server.thoth.gateway import authorized
+        rt = authorized(user, "thoth:read")
+        run = rt.store.db.execute("SELECT status FROM runs WHERE id=?", (task_id,)).fetchone()
+    root = _os.path.realpath(_os.getenv("THOTH_TASK_DIR", "/host/Thothcraft/tasks"))
+    workdir = _os.path.realpath(_os.path.join(root, task_id))
+    if not workdir.startswith(root + _os.sep):
+        raise HTTPException(404, "Unknown task")
     if not _os.path.isdir(workdir):
         raise HTTPException(404, "Unknown task")
     activity, busy = "idle", False
@@ -389,6 +409,8 @@ async def local_task_status(task_id: str, user: User = Depends(get_current_user)
     error = _os.path.isfile(_os.path.join(workdir, "error.txt"))
     state = ("running" if busy else
              "done" if done else "failed" if error else "unknown")
+    if run:
+        state = run["status"]
     return {"task_id": task_id,
             "state": state,
             "activity": activity, "files": files}
@@ -792,6 +814,12 @@ async def list_chat_messages(chat_session_id: Optional[str] = None,
                              offset: int = Query(0, ge=0),
                              user: User = Depends(get_current_user),
                              db: Session = Depends(get_db)):
+    if os.getenv("BRAIN_PROFILE") == "edge" and (chat_session_id or "main") == "main":
+        from server.thoth.compat import history
+        return history(user, limit, offset)
+    if os.getenv("BRAIN_PROFILE") == "edge":
+        from server.thoth.gateway import authorized
+        authorized(user, None)
     out: List[Dict[str, Any]] = []
     for r in _chat_rows(db, user.userId, chat_session_id or "main", limit, offset):
         stamp = r.created_at.isoformat() + "Z" if r.created_at else None
@@ -805,6 +833,12 @@ async def list_chat_messages(chat_session_id: Optional[str] = None,
 async def clear_chat_messages(chat_session_id: Optional[str] = None,
                               user: User = Depends(get_current_user),
                               db: Session = Depends(get_db)):
+    if os.getenv("BRAIN_PROFILE") == "edge" and (chat_session_id or "main") == "main":
+        from server.thoth.compat import clear
+        clear(user)
+    elif os.getenv("BRAIN_PROFILE") == "edge":
+        from server.thoth.gateway import authorized
+        authorized(user, None)
     db.query(ChatRecord).filter(
         ChatRecord.userId == user.userId,
         ChatRecord.chatId == (chat_session_id or "main")).delete()
@@ -890,6 +924,12 @@ async def post_chat_message(request: Request,
     session = request.query_params.get("chat_session_id") or "main"
 
     local = _local_owner(user)
+    if os.getenv("BRAIN_PROFILE") == "edge" and session == "main":
+        from server.thoth.compat import legacy_stream
+        return legacy_stream(user, db, body)
+    if os.getenv("BRAIN_PROFILE") == "edge":
+        from server.thoth.gateway import authorized
+        authorized(user, None)
     use_codex = local and os.getenv("THOTH_CODEX_URL")
     selected = body.get("context")
     has_timeline_selection = isinstance(selected, dict) and selected.get("type") == "timeline"
@@ -901,7 +941,7 @@ async def post_chat_message(request: Request,
     )
     messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     try:
-        ctx = None if use_codex and has_timeline_selection else _chat_context(
+        ctx = None if local and (session != 'main' or has_timeline_selection) else _chat_context(
             db, user.userId, user, cfg=_load_config(db, user.userId),
         )
         if ctx:
@@ -918,7 +958,7 @@ async def post_chat_message(request: Request,
             messages.append({"role": "user", "content": r.query_text[:history_chars]})
         if r.response:
             messages.append({"role": "assistant", "content": r.response[:history_chars]})
-    if local and os.getenv("BRAIN_PROFILE") == "edge" and (has_timeline_selection or use_codex):
+    if local and os.getenv("BRAIN_PROFILE") == "edge" and (has_timeline_selection or (session == "main" and use_codex)):
         from server.v1.edge_timeline import chat_evidence
 
         evidence = chat_evidence(db, user.userId, selected)

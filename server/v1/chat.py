@@ -832,6 +832,24 @@ async def chat(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Question (+ attachments) → context-grounded rich answer."""
+    if os.getenv("BRAIN_PROFILE") == "edge" and body.chat_id == "main":
+        from server.thoth.conversation import Turn
+        from server.thoth.gateway import authorized
+        from server.thoth.inference import model
+        rt = authorized(current_user, "thoth:chat")
+        if body.attachments:
+            raise HTTPException(422, "Use /v2/files for Edge chat attachments")
+        if not body.message.strip() or len(body.message) > 12000:
+            raise HTTPException(422, "Provide 1–12000 characters")
+        turn = Turn(text=body.message, source="chat", include_context=body.include_context,
+                    complex=body.model in ("advanced", "6"))
+        db.rollback()
+        rt.conversation.submit(turn)
+        answer = await rt.conversation.wait(turn.turn_id)
+        return {"answer": answer, "turn_id": turn.turn_id, "assessments": [], "widgets": [],
+                "context_used": {"revision": rt.store.context().revision} if body.include_context else None,
+                "attachments": [], "model": {"tier": body.model, "id": model()},
+                "chat_id": "main", "generated_at": time.time()}
     privacy.require(current_user, "cloud_processing")
     tier = (body.model or "standard").lower()
     if tier not in _TIERS:
@@ -922,6 +940,12 @@ async def get_chat_history(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Read the shared, account-scoped conversation transcript."""
+    if os.getenv("BRAIN_PROFILE") == "edge" and chat_id == "main":
+        from server.thoth.compat import history
+        return {"chat_id": chat_id, "messages": [
+            {"role": "assistant" if item["sender"] == "ai" else "user",
+             "content": item["text"], "timestamp": item["created_at"]}
+            for item in history(current_user, limit)]}
     rows = db.query(ChatRecord).filter(
         ChatRecord.userId == current_user.userId,
         ChatRecord.chatId == chat_id,
@@ -949,6 +973,12 @@ async def import_chat_history(
     has no saved turns yet. This lets the web hub migrate its old browser
     history without overwriting an app-created transcript.
     """
+    runtime = None
+    if os.getenv("BRAIN_PROFILE") == "edge" and body.chat_id == "main":
+        from server.thoth.gateway import authorized
+        runtime = authorized(current_user, None)
+        if runtime.store.turns(1):
+            return {"chat_id": "main", "imported_turns": 0, "already_exists": True}
     existing = db.query(ChatRecord.queryId).filter(
         ChatRecord.userId == current_user.userId,
         ChatRecord.chatId == body.chat_id,
@@ -979,6 +1009,9 @@ async def import_chat_history(
     if turns:
         db.add_all(turns)
         db.commit()
+        if runtime:
+            from server.thoth.compat import migrate
+            migrate(runtime, force=True)
     return {"chat_id": body.chat_id, "imported_turns": len(turns),
             "already_exists": False}
 
@@ -990,12 +1023,16 @@ async def clear_chat_history(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Clear the shared transcript for the selected chat on all clients."""
+    shared_count = None
+    if os.getenv("BRAIN_PROFILE") == "edge" and chat_id == "main":
+        from server.thoth.compat import clear
+        shared_count = clear(current_user)
     deleted = db.query(ChatRecord).filter(
         ChatRecord.userId == current_user.userId,
         ChatRecord.chatId == chat_id,
     ).delete(synchronize_session=False)
     db.commit()
-    return {"chat_id": chat_id, "deleted_turns": deleted}
+    return {"chat_id": chat_id, "deleted_turns": deleted if shared_count is None else shared_count}
 
 
 @router.get("/context")

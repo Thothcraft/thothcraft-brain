@@ -1718,12 +1718,19 @@ def decay(db: Session, user_id: int, now: float) -> Dict[str, List[Any]]:
 LLMFn = Callable[[Dict[str, Any]], Dict[str, Any]]
 
 
+def local_update(bundle):
+    from server.thoth.inference import structured
+    return structured(_SYSTEM_PROMPT, bundle, _map_tool_schema()["function"]["parameters"])
+
+
 def run_build(db: Session, user_id: int, *, now: Optional[float] = None,
               window_s: float = DEFAULT_WINDOW_S, dry_run: bool = False,
               llm: Optional[LLMFn] = None) -> Dict[str, Any]:
     now = now or time.time()
     seed_devices(db, user_id, now, with_edges=not dry_run)
     bundle = build_bundle(db, user_id, now, window_s)
+    if llm is None and os.getenv("BRAIN_PROFILE") == "edge":
+        llm = local_update
     if llm is None:
         # Hosted call — authorized + metered like every inference path
         # (an injected ``llm`` is local and bypasses metering).

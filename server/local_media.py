@@ -44,10 +44,10 @@ def transcribe_segments(audio: bytes, *, maximum_seconds: int | None = None):
         return [segment for segment in segments if segment.text.strip()]
 
 
-def synthesize(text: str) -> bytes:
+def synthesize(text: str, *, voice: str = 'en') -> bytes:
     try:
         result = subprocess.run(
-            ["espeak-ng", "--stdout", "--stdin"], input=text.encode(),
+            ["espeak-ng", "-v", voice, "--stdout", "--stdin"], input=text.encode(),
             capture_output=True, check=True, timeout=20,
         )
     except (OSError, subprocess.SubprocessError):

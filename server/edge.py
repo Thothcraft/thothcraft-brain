@@ -17,6 +17,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from server.thoth.gateway import router as thoth_router
+from server.thoth.runtime import serve
 from server.auth import create_access_token, get_current_user
 from server.db import Base, SessionLocal, User, engine, get_db
 from server.desktop_media import router as desktop_media
@@ -69,6 +71,7 @@ async def lifespan(_app):
                 os.environ["THOTH_LOCAL_OWNER_ID"] = str(local.userId)
             owner(db)
     workers = [asyncio.create_task(worker()) for worker in (collect_forever, report_forever)]
+    workers.append(asyncio.create_task(serve(_app, owner), name="thoth-runtime"))
     try:
         yield
     finally:
@@ -93,6 +96,7 @@ if desktop_origins:
 app.include_router(v1, prefix="/v1")
 app.include_router(root_router)
 app.include_router(timeline_router)
+app.include_router(thoth_router)
 app.include_router(desktop_media)
 app.include_router(desktop_chat)
 app.include_router(devices, prefix="/api")

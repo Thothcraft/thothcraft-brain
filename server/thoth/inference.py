@@ -1,0 +1,81 @@
+"""OpenAI-compatible local transport. No proxy, redirects, hosted fallback or hosted key."""
+import ipaddress
+import json
+import os
+from urllib.parse import urlsplit
+import httpx
+
+
+def endpoint(reason=False):
+    value = os.getenv("THOTH_REASON_URL" if reason else "THOTH_CHAT_URL") or os.getenv("THOTH_LOCAL_LLM_URL", "")
+    url = urlsplit(value)
+    host = url.hostname or ""
+    try:
+        ip = ipaddress.ip_address(host)
+        local = (ip.is_loopback or ip.is_private) and not (ip.is_unspecified or ip.is_link_local or ip.is_multicast)
+    except ValueError:
+        local = host in {"localhost", "host.docker.internal"}
+    if not local or url.scheme not in ("http", "https") or url.username is not None or url.query or url.fragment:
+        raise ValueError("Configure a local Thoth model endpoint")
+    return value.rstrip("/") + "/chat/completions"
+
+
+def model(reason=False):
+    if reason:
+        return os.getenv("THOTH_REASON_MODEL", "gpt-oss:20b")
+    return os.getenv("THOTH_CHAT_MODEL") or os.getenv("THOTH_LOCAL_MODEL") or "qwen3:4b"
+
+
+def structured(system, data, schema=None):
+    prompt = system + "\nReturn a single JSON object. No markdown, hidden reasoning or tools."
+    if schema:
+        prompt += "\nRequired shape: " + json.dumps(schema, ensure_ascii=False)
+    body = {"model": model(True), "stream": False, "temperature": 0.1, "max_tokens": 6000,
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "system", "content": prompt},
+                         {"role": "user", "content": json.dumps(data, default=str, ensure_ascii=False)}]}
+    with httpx.Client(trust_env=False, timeout=180) as client:
+        response = client.post(endpoint(True), json=body)
+        response.raise_for_status()
+        result = json.loads(response.json()["choices"][0]["message"]["content"])
+    if not isinstance(result, dict):
+        raise ValueError("Invalid local inference document")
+    return result
+
+
+async def stream(messages):
+    payload = {"model": model(), "messages": messages, "stream": True, "max_tokens": 2048,
+               "chat_template_kwargs": {"enable_thinking": False}}
+    async with httpx.AsyncClient(trust_env=False, timeout=90) as client:
+        async with client.stream("POST", endpoint(), json=payload) as response:
+            response.raise_for_status()
+            hidden, pending = False, ""
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == "[DONE]":
+                    return
+                choices = json.loads(raw).get("choices") or []
+                if not choices:
+                    continue
+                pending += choices[0].get("delta", {}).get("content") or ""
+                while pending:
+                    mark = "</think>" if hidden else "<think>"
+                    if mark in pending:
+                        part, pending = pending.split(mark, 1)
+                        if not hidden and part:
+                            yield part
+                        hidden = not hidden
+                    else:
+                        keep = next((n for n in range(len(mark)-1, 0, -1)
+                                     if pending.endswith(mark[:n])), 0)
+                        part, pending = pending[:len(pending)-keep], pending[len(pending)-keep:]
+                        if not hidden and part:
+                            yield part
+                        break
+                if choices[0].get("finish_reason"):
+                    if pending and not hidden:
+                        yield pending
+                    return
+            raise RuntimeError("Model stream ended without a final frame")

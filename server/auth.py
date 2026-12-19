@@ -386,6 +386,11 @@ def get_current_user(
         ).first()
         if not key:
             raise credentials_exception
+        # Dedicated Thoth keys must not inherit access to legacy endpoints that
+        # were designed for full user sessions.
+        if key.scope_list() and all(scope.startswith("thoth:") for scope in key.scope_list()):
+            if not request.url.path.startswith("/v1/thoth/"):
+                raise HTTPException(403, "Thoth credential restricted to the gateway")
         user = db.query(User).filter(User.userId == key.user_id).first()
         if not user:
             raise credentials_exception
@@ -472,7 +477,8 @@ def get_current_user(
 # and may only perform the matching operations.
 AUTOMATION_SCOPES = {"sensor:stream", "model:deploy", "capture",
                      "device:read", "device:control", "predictions:read",
-                     "context:write"}
+                     "context:write", "thoth:read", "thoth:chat",
+                     "thoth:delegate", "thoth:observe"}
 
 
 def hash_automation_key(raw_key: str) -> str:
