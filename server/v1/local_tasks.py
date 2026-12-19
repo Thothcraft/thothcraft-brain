@@ -167,7 +167,7 @@ def execute_task(task_id: str, workdir: str, task: LocalTaskRequest,
                       for item in task.inputs],
         }, ensure_ascii=False)
         try:
-            content = _run_agent(task_id, workdir, task)
+            content = _run_agent(task_id, workdir, task, user_id)
             model = "gpt-oss:20b+codex"
         except RuntimeError:
             model, content = local_completion([
@@ -195,7 +195,59 @@ def run_task(task: LocalTaskRequest, user_id: int = 0) -> dict:
     return execute_task(task_id, workdir, task, user_id)
 
 
-def _run_agent(task_id: str, workdir: str, task: "LocalTaskRequest") -> str:
+def _device_context(user_id: int) -> str:
+    """The user's device fleet, so the agent can reach their other machines
+    without being told about them in the prompt: file-server endpoints the
+    devices published (name + LAN URL), registered devices (IoT etc.), and
+    where SSH peers/tools live on the host."""
+    from server.db import SessionLocal
+    from sqlalchemy import text as _text
+
+    lines: list[str] = []
+    db = SessionLocal()
+    try:
+        rows = db.execute(_text(
+            "SELECT body FROM app_doc WHERE user_id = :u "
+            "AND kind = 'files_endpoint'"), {"u": user_id}).fetchall()
+        eps = []
+        for (body,) in rows:
+            try:
+                d = json.loads(body)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(d, dict) and d.get("url"):
+                eps.append(f"- {d.get('label') or d.get('name')}: {d['url']}")
+        if eps:
+            lines.append("Devices publishing file servers on the user's LAN "
+                         "(their URL reveals the device's LAN address):\n" +
+                         "\n".join(eps))
+        try:
+            from server.db import Device
+            devs = db.query(Device).filter(Device.userId == user_id).all()
+            drows = [f"- {d.device_name} ({d.device_type or 'unknown'}, "
+                     f"{'online' if d.online else 'offline'})"
+                     for d in devs]
+            if drows:
+                lines.append("Registered devices:\n" + "\n".join(drows))
+        except Exception:
+            pass
+    finally:
+        db.close()
+    home = os.getenv("THOTH_HOST_HOME", "/home/gad")
+    lines.append(
+        "The user's other machines are often reachable from this host over "
+        f"passwordless SSH — check {home}/.ssh/config and "
+        f"{home}/.ssh/known_hosts for peers. Semantic search tools live in "
+        f"{home}/Thothcraft/tools/ (dirsearch.py finds directories by meaning "
+        "locally or over SSH, esearch.py searches inside files). If a task "
+        "needs the user (a login, a choice only they can make), ask via "
+        "`osascript -e 'display dialog ...'` over SSH to their desktop and "
+        "block on the answer — do not end the task to ask.")
+    return "\n\n".join(lines)
+
+
+def _run_agent(task_id: str, workdir: str, task: "LocalTaskRequest",
+               user_id: int = 0) -> str:
     """Codex agent pass — tools on, cwd=task workdir. The agent locates
     input files itself (host paths stay host-side via the taskrun bridge
     description in the prompt), writes code, runs it, iterates."""
@@ -209,6 +261,11 @@ def _run_agent(task_id: str, workdir: str, task: "LocalTaskRequest") -> str:
     tools_py = os.path.join(host_home, "Thothcraft/.venv-tools/bin/python")
     agent_prompt = "\n".join([
         "You are the thothcraft edge agent completing a user task.",
+        (f"You run ON the user's primary machine — 'this machine', 'my "
+         f"desktop', 'local' in the task all mean the host under "
+         f"{host_home}. Its files (~/Desktop/marking, ~/Downloads, …) are "
+         f"directly readable at {host_home}/Desktop, {host_home}/Downloads — "
+         "do not SSH or fetch them; read them in place."),
         f"Task: {task.prompt}",
         f"Input files (host paths, read them yourself): {json.dumps(files)}",
         (f"Named inputs to locate yourself — find them under {host_home} "
@@ -220,9 +277,22 @@ def _run_agent(task_id: str, workdir: str, task: "LocalTaskRequest") -> str:
         f"code is needed (matplotlib/pypdf live in {tools_py} — invoke "
         "that interpreter explicitly). Produce the deliverable files, then "
         "finish with a Markdown summary of what you made.",
+        (f"Besides your cwd, {host_home}/Thothcraft is writable — it is the "
+         "shared filesystem that apps on every device browse. Deliverables "
+         "the user must see from other devices (reports, marked files) go "
+         f"there. {host_home}/Desktop/marking is a symlink into it "
+         "(…/Thothcraft/marking), so writes under either path land in the "
+         "shared filesystem — prefer writing the Thothcraft path directly."),
         "Use absolute paths only — ~ does not resolve inside your sandbox.",
         "Never wrap commands in 'bash -lc' or other login shells (they "
-        "reset cwd to HOME) — run commands directly or with 'bash -c'."])
+        "reset cwd to HOME) — run commands directly or with 'bash -c'.",
+        "Prefer acting over asking: before asking the user for a path, "
+        "folder name, or mapping, try to discover it yourself (find, ssh to "
+        "their other machines, the tools below). Ask the user ONLY for "
+        "things they alone can provide — a login they must do in a browser, "
+        "a credential, an ambiguous choice — never for a location or name "
+        "you could search for.",
+        _device_context(user_id)])
     req = Request(url + "/complete",
                   data=json.dumps({
                       "prompt": agent_prompt, "background": False,

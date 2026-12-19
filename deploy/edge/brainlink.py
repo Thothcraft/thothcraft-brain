@@ -459,49 +459,15 @@ class GattApp:
         await self._start_observer(adapter)
 
     # -- observer role -----------------------------------------------------------
-    # Watch-modeled discovery: BlueZ's InterfacesAdded/PropertiesChanged
-    # fire for every advert; we record thoth-named (or a0630100-carrying)
-    # devices so a room node is "discovered" the moment it's on-air —
-    # before any central link or commissioning write.
+    # Watch-modeled discovery: BlueZ StartDiscovery keeps the device list
+    # hot; we poll GetManagedObjects (catches devices seen before this
+    # daemon started too — no reliance on InterfacesAdded timing) and
+    # record thoth-named / a0630100-carrying devices so a room node is
+    # "discovered" the moment it's on-air.
     async def _start_observer(self, adapter: str) -> None:
         from dbus_next import Message, Variant
 
         bus = self._bus
-
-        def _on_message(msg):
-            if msg.message_type.name != "SIGNAL":
-                return
-            try:
-                if msg.member == "InterfacesAdded":
-                    _handle(msg.body[1])
-                elif (msg.member == "PropertiesChanged"
-                      and msg.body and msg.body[0] == "org.bluez.Device1"):
-                    _handle(msg.body[1])
-            except Exception:
-                return
-
-        def _handle(props: Dict[str, Any]) -> None:
-            dev = props.get("org.bluez.Device1") or props
-            name = dev.get("Name")
-            name = name.value if hasattr(name, "value") else name
-            addr = dev.get("Address")
-            addr = addr.value if hasattr(addr, "value") else addr
-            rssi = dev.get("RSSI")
-            rssi = rssi.value if hasattr(rssi, "value") else rssi
-            uuids = dev.get("ServiceUUIDs") or dev.get("UUIDs") or []
-            uuids = [u.value if hasattr(u, "value") else u for u in uuids]
-            low = (name or "").lower()
-            hit = (any(low.startswith(p) for p in
-                       ("thothcraft-", "thoth-setup-", "thoth-"))
-                   or SVC_UUID in [str(u).lower() for u in uuids])
-            if hit and addr:
-                first = addr not in self.link.seen
-                self.link.note_seen(addr, name, rssi)
-                if first:
-                    log.info("thoth device discovered: %s (%s)", name, addr)
-                    self.link.persist()
-
-        bus.add_message_handler(_on_message)
         try:
             await bus.call(Message(
                 destination=BLUEZ, path=f"/org/bluez/{adapter}",
@@ -521,6 +487,46 @@ class GattApp:
                 log.info("observer: scanning for thoth devices")
         except Exception as exc:
             log.info("StartDiscovery failed: %s", exc)
+        asyncio.create_task(self._observer_poll(adapter))
+
+    async def _observer_poll(self, adapter: str) -> None:
+        from dbus_next import Message
+
+        def _v(x):
+            return x.value if hasattr(x, "value") else x
+
+        while True:
+            try:
+                reply = await self._bus.call(Message(
+                    destination=BLUEZ, path="/",
+                    interface="org.freedesktop.DBus.ObjectManager",
+                    member="GetManagedObjects"))
+                objs = reply.body[0] if reply.body else {}
+                for path, ifaces in objs.items():
+                    dev = ifaces.get("org.bluez.Device1")
+                    if not dev:
+                        continue
+                    if f"/org/bluez/{adapter}/" not in path:
+                        continue
+                    name = _v(dev.get("Name"))
+                    addr = _v(dev.get("Address"))
+                    rssi = _v(dev.get("RSSI"))
+                    uuids = [str(_v(u)).lower() for u in
+                             (dev.get("ServiceUUIDs") or [])]
+                    low = (name or "").lower()
+                    hit = (any(low.startswith(p) for p in
+                               ("thothcraft-", "thoth-setup-", "thoth-"))
+                           or SVC_UUID in uuids)
+                    if hit and addr:
+                        first = addr not in self.link.seen
+                        self.link.note_seen(addr, name, rssi)
+                        if first:
+                            log.info("thoth device discovered: %s (%s)",
+                                     name, addr)
+            except Exception as exc:
+                log.debug("observer poll failed: %s", exc)
+            self.link.persist()  # refresh seen ages/state every pass
+            await asyncio.sleep(15)
 
 
 async def main() -> None:

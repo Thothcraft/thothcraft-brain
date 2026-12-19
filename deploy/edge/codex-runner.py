@@ -185,6 +185,9 @@ class Runner:
             # workspace-write otherwise sandboxes the network away — tasks that
             # reach LAN peers (e.g. driving the Mac browser over ssh) need it.
             "-c", "sandbox_workspace_write.network_access=true",
+            # The shared filesystem apps expose to each other — deliverables
+            # like feedback.md must land here to be visible beyond the task dir.
+            "-c", f"sandbox_workspace_write.writable_roots={json.dumps([os.getenv('THOTH_SHARED_DIR', '/home/gad/Thothcraft')])}",
             "-c", 'model_provider="thoth-local"',
             "-c", 'model_providers.thoth-local.name="Thothcraft local"',
             "-c", f"model_providers.thoth-local.base_url={json.dumps(provider_url)}",
