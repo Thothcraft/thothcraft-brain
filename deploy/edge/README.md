@@ -146,3 +146,28 @@ Configure the macOS collector with `http://127.0.0.1:18104` and the dedicated
 `THOTH_TIMELINE_INGEST_KEY` through a private configuration file on the Mac.
 The LaunchAgent samples the foreground application once per minute and queues
 observations locally when the SSH bridge reconnects or Edge Brain is down.
+
+
+## Persistent Thoth models
+
+The shared runtime holds its owner ledger on the existing data volume under
+/data/thoth. Configure THOTH_REASON_URL and THOTH_REASON_MODEL for the existing
+GPT-OSS-20B server, with a Docker-reachable local address (a host-only loopback
+listener may require an approved local bridge). Configure THOTH_CHAT_URL and
+THOTH_CHAT_MODEL separately. For a dedicated CPU-only lightweight GGUF, put
+thoth-chat.gguf in the models directory and launch the optional profile:
+
+```sh
+docker compose --profile thoth-chat config --quiet
+docker compose --profile thoth-chat up -d --build brain chat-llm
+```
+
+Alternatively use a local OpenAI-compatible server with the installed
+lightweight model ID. Do not send owner context to a hosted endpoint. The
+existing llm service is independent and can be retained for legacy tasks.
+See ../../docs/thoth-runtime.md for API details, policies and client migration.
+The new streaming gateway requires a direct trusted connection to Edge Brain;
+the existing cloud relay is HTTP request/response only and does not yet tunnel
+the new audio WebSocket or live SSE. Released mobile profiles pinned to cloud
+require additional secure relay work; test with a supported direct Edge debug
+profile in the meantime.

@@ -44,6 +44,12 @@ services:
       THOTH_CODEX_TOKEN: ${THOTH_CODEX_TOKEN:-}
       THOTH_LOCAL_MODEL: local
       THOTH_LOCAL_LLM_URL: ${THOTH_LOCAL_LLM_URL:-http://host.docker.internal:18881/v1}
+      THOTH_CHAT_URL: ${THOTH_CHAT_URL:-http://127.0.0.1:18883/v1}
+      THOTH_CHAT_MODEL: ${THOTH_CHAT_MODEL:-thoth-chat}
+      THOTH_REASON_URL: ${THOTH_REASON_URL:-http://host.docker.internal:18881/v1}
+      THOTH_REASON_MODEL: ${THOTH_REASON_MODEL:-gpt-oss:20b}
+      THOTH_INTERVAL_SECONDS: ${THOTH_INTERVAL_SECONDS:-600}
+      THOTH_STATE_DIR: /data/thoth
       THOTH_LOCAL_LLM_TIMEOUT_S: ${THOTH_LOCAL_LLM_TIMEOUT_S:-600}
       DATABASE_IDLE_TRANSACTION_TIMEOUT_MS: ${DATABASE_IDLE_TRANSACTION_TIMEOUT_MS:-600000}
       THOTH_WHISPER_MODEL: /models/whisper
@@ -104,6 +110,26 @@ services:
         read_only: true
         bind:
           create_host_path: false
+  chat-llm:
+    # Optional lightweight local conversational server; do not preload a
+    # second large reasoning model. Install the selected GGUF first.
+    profiles:
+      - thoth-chat
+    platform: linux/amd64
+    build:
+      context: ../..
+      dockerfile: deploy/edge/Dockerfile.llm
+    restart: unless-stopped
+    network_mode: service:brain
+    depends_on:
+      brain:
+        condition: service_started
+    command: ["--model", "/models/${THOTH_CHAT_GGUF:-thoth-chat.gguf}", "--alias", "thoth-chat", "--host", "127.0.0.1", "--port", "18883", "--ctx-size", "${THOTH_CHAT_CONTEXT:-8192}", "--threads", "${THOTH_CHAT_THREADS:-4}", "--parallel", "1", "--no-webui"]
+    volumes:
+      - type: bind
+        source: ${THOTH_MODELS_DIR:-./models}
+        target: /models
+        read_only: true
   uplink:
     # Edge Brain → cloud tunnel: pairs this Brain with the owner's account and
     # serves the local API through the cloud node channel so the app reaches it
