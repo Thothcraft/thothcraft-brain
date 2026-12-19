@@ -34,7 +34,10 @@ def structured(system, data, schema=None):
             "response_format": {"type": "json_object"},
             "messages": [{"role": "system", "content": prompt},
                          {"role": "user", "content": json.dumps(data, default=str, ensure_ascii=False)}]}
-    with httpx.Client(trust_env=False, timeout=180) as client:
+    if effort := os.getenv("THOTH_REASON_EFFORT"):
+        body["reasoning_effort"] = effort
+    timeout = float(os.getenv("THOTH_LOCAL_LLM_TIMEOUT_S", "180"))
+    with httpx.Client(trust_env=False, timeout=timeout) as client:
         response = client.post(endpoint(True), json=body)
         response.raise_for_status()
         result = json.loads(response.json()["choices"][0]["message"]["content"])
@@ -46,6 +49,8 @@ def structured(system, data, schema=None):
 async def stream(messages):
     payload = {"model": model(), "messages": messages, "stream": True, "max_tokens": 2048,
                "chat_template_kwargs": {"enable_thinking": False}}
+    if effort := os.getenv("THOTH_CHAT_REASONING_EFFORT"):
+        payload["reasoning_effort"] = effort
     async with httpx.AsyncClient(trust_env=False, timeout=90) as client:
         async with client.stream("POST", endpoint(), json=payload) as response:
             response.raise_for_status()
