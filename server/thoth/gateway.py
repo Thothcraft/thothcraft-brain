@@ -168,3 +168,86 @@ async def speech(body: Speak, rt=chat):
     from server.local_media import synthesize
     data = await asyncio.to_thread(synthesize, body.text, voice=rt.store.persona().voice)
     return Response(data, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+# ---- Task graphs -----------------------------------------------------------
+
+class TaskCreate(BaseModel):
+    template: str | None = Field(None, max_length=60)
+    params: dict[str, str] = Field(default_factory=dict)
+    text: str | None = Field(None, max_length=8000)
+    title: str | None = Field(None, max_length=200)
+    source: str = Field("desktop", max_length=96)
+
+
+class TaskControl(BaseModel):
+    action: Literal["pause", "resume", "stop", "retry", "augment", "answer", "approve"]
+    text: str = Field("", max_length=8000)
+    step: str | None = Field(None, max_length=200)
+    approve: bool = True
+
+
+@router.get("/templates")
+async def templates(rt=read):
+    from .tasks import TEMPLATES
+    return {"templates": [{"id": k, "title": v["title"], "summary": v["summary"], "params": v["params"],
+                           "steps": [s["id"] for s in v["steps"]]} for k, v in TEMPLATES.items()]}
+
+
+@router.get("/tasks")
+async def tasks(rt=read):
+    items = rt.tasks.list() + rt.tasks.local_runs()
+    items.sort(key=lambda t: t.get("created") or 0, reverse=True)
+    return {"tasks": items[:40]}
+
+
+@router.post("/tasks")
+async def create_task(body: TaskCreate, rt=permission("thoth:delegate")):
+    from .tasks import plan
+    template, params, title = body.template, body.params, body.title
+    if not template:
+        if not body.text:
+            raise HTTPException(422, "Pick a template or describe the task")
+        planned = await asyncio.to_thread(plan, body.text)
+        template, params, title = planned["template"], planned["params"], title or planned["title"]
+    return rt.tasks.create(template, params, title, body.source)
+
+
+@router.get("/tasks/{task_id}")
+async def get_task(task_id: str, rt=read):
+    return rt.tasks.task(task_id)
+
+
+@router.post("/tasks/{task_id}/control")
+async def control_task(task_id: str, body: TaskControl, rt=permission("thoth:delegate")):
+    return rt.tasks.control(task_id, body.action, body.text, body.step, body.approve)
+
+
+class GoogleCode(BaseModel):
+    code: str = Field(min_length=4, max_length=2048)
+
+
+@router.get("/integrations")
+async def integrations(rt=read):
+    from . import google
+    return {"google": {"connected": bool(google.account(rt.store)), "account": google.account(rt.store)}}
+
+
+@router.post("/integrations/google/start")
+async def google_start(rt=owner):
+    from . import google
+    state = uuid.uuid4().hex
+    rt.store.put("google_state", state)
+    return {"auth_url": google.auth_url(state), "redirect_uri": google.REDIRECT, "state": state}
+
+
+@router.post("/integrations/google/code")
+async def google_code(body: GoogleCode, rt=owner):
+    from . import google
+    try:
+        email = await asyncio.to_thread(google.exchange, rt.store, body.code)
+    except Exception as exc:
+        raise HTTPException(400, f"Google sign-in failed: {type(exc).__name__}")
+    rt.events.emit("integration.connected", service="google", account=email)
+    rt.tasks.integration_ready("google")
+    return {"connected": True, "account": email}

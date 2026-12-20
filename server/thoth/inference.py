@@ -26,19 +26,21 @@ def model(reason=False):
     return os.getenv("THOTH_CHAT_MODEL") or os.getenv("THOTH_LOCAL_MODEL") or "qwen3:4b"
 
 
-def structured(system, data, schema=None):
+def structured(system, data, schema=None, fast=False):
+    """JSON from the reasoning model, or from the lightweight chat model when
+    ``fast`` (interactive mapping that must not queue behind cognition)."""
     prompt = system + "\nReturn a single JSON object. No markdown, hidden reasoning or tools."
     if schema:
         prompt += "\nRequired shape: " + json.dumps(schema, ensure_ascii=False)
-    body = {"model": model(True), "stream": False, "temperature": 0.1, "max_tokens": 6000,
+    body = {"model": model(not fast), "stream": False, "temperature": 0.1, "max_tokens": 1500 if fast else 6000,
             "response_format": {"type": "json_object"},
             "messages": [{"role": "system", "content": prompt},
                          {"role": "user", "content": json.dumps(data, default=str, ensure_ascii=False)}]}
-    if effort := os.getenv("THOTH_REASON_EFFORT"):
+    if effort := os.getenv("THOTH_CHAT_REASONING_EFFORT" if fast else "THOTH_REASON_EFFORT"):
         body["reasoning_effort"] = effort
-    timeout = float(os.getenv("THOTH_LOCAL_LLM_TIMEOUT_S", "180"))
+    timeout = 90 if fast else float(os.getenv("THOTH_LOCAL_LLM_TIMEOUT_S", "180"))
     with httpx.Client(trust_env=False, timeout=timeout) as client:
-        response = client.post(endpoint(True), json=body)
+        response = client.post(endpoint(not fast), json=body)
         response.raise_for_status()
         result = json.loads(response.json()["choices"][0]["message"]["content"])
     if not isinstance(result, dict):

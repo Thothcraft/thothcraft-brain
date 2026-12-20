@@ -313,6 +313,7 @@ async def local_task_list(user: User = Depends(get_current_user)):
     if not _local_owner(user):
         raise HTTPException(404, "Local tasks are unavailable for this account")
     runs = {}
+    rt = None
     if os.getenv("BRAIN_PROFILE") == "edge":
         from server.thoth.gateway import authorized
         rt = authorized(user, "thoth:read")
@@ -348,6 +349,24 @@ async def local_task_list(user: User = Depends(get_current_user)):
                 "model": detail.get("model", ""),
                 "files": files,
             })
+    if rt is not None:
+        # Task-graph engine runs show up here too so every client sees one
+        # queue — multi-phase tasks flatten to a single running/done card.
+        existing = {t["task_id"] for t in tasks}
+        state_map = {"queued": "running", "running": "running",
+                     "waiting": "running", "paused": "running", "done": "done"}
+        for t in rt.tasks.list(40):
+            if t["id"] in existing:
+                continue
+            workdir = _os.path.join(root, t["id"])
+            files = sorted(_os.path.relpath(_os.path.join(r, f), workdir)
+                           for r, _d, fs in _os.walk(workdir) for f in fs) \
+                if _os.path.isdir(workdir) else []
+            tasks.append({
+                "task_id": t["id"], "prompt": t["title"],
+                "created_at": t["created"], "inputs": [],
+                "state": state_map.get(t["status"], "failed"),
+                "model": t["template"], "files": files})
     tasks.sort(key=lambda t: t.get("created_at", 0), reverse=True)
     return {"tasks": tasks[:50]}
 

@@ -1,0 +1,12 @@
+[Unit]
+Description=Thoth notifications to phone/watch (ADB) from the Edge Brain persona
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/Desktop/thothcraft/thothcraft-brain/deploy/edge/.env
+ExecStart=/usr/bin/python3 %h/Desktop/thothcraft/thothcraft-brain/deploy/edge/thoth-notify.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

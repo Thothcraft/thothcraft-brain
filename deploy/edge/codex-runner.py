@@ -2,7 +2,7 @@
 """Run read-only, text-only Codex jobs against host-local inference."""
 
 import asyncio
-from concurrent.futures import TimeoutError as FutureTimeout
+from concurrent.futures import CancelledError as FutureCancelled, TimeoutError as FutureTimeout
 from hmac import compare_digest
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +24,7 @@ MAX_MODEL_REQUEST = 1024 * 1024
 MAX_MODEL_EVENT = 256 * 1024
 REASONING_EFFORTS = ("none", "low", "medium", "high")
 MODEL = "gpt-oss:20b"
+MODEL_TIMEOUT = int(os.getenv("THOTH_CODEX_MODEL_TIMEOUT_S", "900"))
 logger = logging.getLogger("edge-codex")
 
 
@@ -187,7 +188,9 @@ class Runner:
             "-c", "sandbox_workspace_write.network_access=true",
             # The shared filesystem apps expose to each other — deliverables
             # like feedback.md must land here to be visible beyond the task dir.
-            "-c", f"sandbox_workspace_write.writable_roots={json.dumps([os.getenv('THOTH_SHARED_DIR', '/home/gad/Thothcraft')])}",
+            # THOTH_WRITABLE_DIRS adds colon-separated extra roots for tasks
+            # whose deliverables live outside the shared dir.
+            "-c", f"sandbox_workspace_write.writable_roots={json.dumps([os.getenv('THOTH_SHARED_DIR', '/home/gad/Thothcraft')] + [d for d in os.getenv('THOTH_WRITABLE_DIRS', '').split(':') if d])}",
             "-c", 'model_provider="thoth-local"',
             "-c", 'model_providers.thoth-local.name="Thothcraft local"',
             "-c", f"model_providers.thoth-local.base_url={json.dumps(provider_url)}",
@@ -334,7 +337,7 @@ class ModelHandler(BaseHTTPRequestHandler):
         pass
 
     def setup(self):
-        self.request.settimeout(300)
+        self.request.settimeout(MODEL_TIMEOUT)
         super().setup()
 
     def do_POST(self):
@@ -357,7 +360,7 @@ class ModelHandler(BaseHTTPRequestHandler):
             logger.warning("bridge 400 path=%s", self.path)
             return self.send_error(400)
         target = urlsplit(endpoint)
-        connection = HTTPConnection(target.hostname, target.port, timeout=300)
+        connection = HTTPConnection(target.hostname, target.port, timeout=MODEL_TIMEOUT)
         try:
             connection.request("POST", target.path + "/responses", body, {
                 "Content-Type": "application/json",
@@ -429,11 +432,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        if self.path != "/complete":
+        if self.path not in ("/complete", "/cancel"):
             return self.reply(404, {})
         authorization = self.headers.get("Authorization", "").encode()
         if not compare_digest(authorization, self.server.authorization):
             return self.reply(401, {})
+        if self.path == "/cancel":
+            # Owner stop/pause: abandon in-flight turns; run() kills the app-server.
+            jobs = list(self.server.inflight)
+            for job in jobs:
+                job.cancel()
+            return self.reply(200, {"cancelled": len(jobs)})
         try:
             size = int(self.headers["Content-Length"])
             if not 0 < size <= MAX_BODY:
@@ -460,8 +469,11 @@ class Handler(BaseHTTPRequestHandler):
                 prompt, background, effort, schema,
                 cwd=body.get("cwd"), tools=bool(body.get("tools"))),
             self.server.loop)
+        self.server.inflight.add(future)
         try:
             result = future.result(timeout=1800)
+        except FutureCancelled:
+            return self.reply(499, {})
         except Busy:
             return self.reply(409, {})
         except FutureTimeout:
@@ -469,6 +481,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(504, {})
         except (RuntimeError, OSError):
             return self.reply(503, {})
+        finally:
+            self.server.inflight.discard(future)
         return self.reply(200, {"text": result})
 
 
@@ -477,6 +491,7 @@ class Server(ThreadingHTTPServer):
         self.loop = loop
         self.runner = runner
         self.authorization = f"Bearer {token}".encode()
+        self.inflight = set()
         super().__init__(address, Handler)
 
 

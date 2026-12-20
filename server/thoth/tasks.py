@@ -1,0 +1,676 @@
+"""Task graphs: templated, verifiable, controllable owner tasks.
+
+A task is a DAG of steps expanded from a template; ``template`` steps embed
+another template as a sub-graph. Every step verifies its own result before it
+is marked done. Owners can pause, resume, stop, augment (add notes/prompts),
+answer questions and approve gates while a task runs; agent steps may stop to
+ASK for something only the owner can provide (a key, a login, a choice).
+"""
+import asyncio
+import csv
+import hashlib
+import io
+import json
+import os
+import re
+import time
+import uuid
+from fastapi import HTTPException
+from . import google
+
+HOME = os.getenv("THOTH_HOST_HOME", "/home/gad")
+TASKS_HOST = HOME + "/Thothcraft/tasks"
+TASKS_LOCAL = "/host/Thothcraft/tasks"
+MAPS = ((HOME + "/Desktop/marking", "/host/Thothcraft/marking"),
+        (HOME + "/Thothcraft", "/host/Thothcraft"), (HOME + "/Downloads", "/host/Downloads"))
+FINAL = ("done", "failed", "cancelled")
+
+ASK_RULE = ("If you need something only the owner can provide (a credential, a login, a choice "
+            "between real alternatives), stop and make your final answer a single line "
+            "'ASK: <question>'. Do not guess credentials and do not open dialogs.")
+
+TEMPLATES = {
+    "agent.task": {
+        "title": "Agent task", "summary": "Free-form task for the local agent, verified by its outputs.",
+        "params": {"prompt": "What to do", "expect": "Optional file that must exist afterwards"},
+        "steps": [{"id": "work", "kind": "agent", "title": "Do the task", "prompt": "{prompt}",
+                   "verify": {"exists": ["{expect}"]}}]},
+    "mark.submission": {
+        "title": "Mark a submission", "summary": "Mark a submission against its rubric and save feedback.",
+        "params": {"folder": "Folder with the submission and rubric", "output": "Feedback file to write"},
+        "steps": [{"id": "mark", "kind": "agent", "title": "Mark against the rubric", "prompt":
+                   "Mark the submission in {folder} against the rubric PDF in that folder (unzip code "
+                   "submissions; read PDFs with pdftotext or pypdf). For every rubric criterion quote "
+                   "the exact section/sentence as evidence, give the level and mark, then a total and an "
+                   "overall comment. Write Markdown to {output}. If {output} already exists, move it to "
+                   "a .old.md name first instead of deleting it.",
+                   "verify": {"exists": ["{output}"], "min_bytes": 400}}]},
+    "drive.upload": {
+        "title": "Upload to Google Drive", "summary": "Upload a file and verify its checksum on Drive.",
+        "params": {"path": "File to upload", "folder": "Drive folder name (created if missing)"},
+        "steps": [{"id": "google", "kind": "integration", "title": "Google Drive access", "service": "google"},
+                  {"id": "upload", "kind": "drive.upload", "title": "Upload {path}", "needs": ["google"],
+                   "path": "{path}", "folder": "{folder}"}]},
+    "drive.download": {
+        "title": "Download from Google Drive", "summary": "Find a Drive file, download it, verify size and checksum.",
+        "params": {"query": "Drive file name or query", "dest": "Folder to save into"},
+        "steps": [{"id": "google", "kind": "integration", "title": "Google Drive access", "service": "google"},
+                  {"id": "download", "kind": "drive.download", "title": "Download '{query}'", "needs": ["google"],
+                   "query": "{query}", "dest": "{dest}"}]},
+    "docs.create": {
+        "title": "Create a Google Doc", "summary": "Create a Doc from text or a file and verify its content.",
+        "params": {"title": "Document title", "text": "Text, or a path to a .md/.txt file", "folder": "Drive folder"},
+        "steps": [{"id": "google", "kind": "integration", "title": "Google Drive access", "service": "google"},
+                  {"id": "doc", "kind": "docs.create", "title": "Create doc '{title}'", "needs": ["google"],
+                   "name": "{title}", "text": "{text}", "folder": "{folder}"}]},
+    "docs.update": {
+        "title": "Modify a Google Doc", "summary": "Append to or replace a Doc's text and verify the change.",
+        "params": {"query": "Doc name", "text": "Text or file path", "mode": "append or replace"},
+        "steps": [{"id": "google", "kind": "integration", "title": "Google Drive access", "service": "google"},
+                  {"id": "doc", "kind": "docs.update", "title": "Update doc '{query}'", "needs": ["google"],
+                   "query": "{query}", "text": "{text}", "mode": "{mode}"}]},
+    "sheets.create": {
+        "title": "Create a Google Sheet", "summary": "Create a Sheet from CSV rows or a .csv file; verify rows.",
+        "params": {"title": "Sheet title", "csv": "CSV text or path to .csv", "folder": "Drive folder"},
+        "steps": [{"id": "google", "kind": "integration", "title": "Google Drive access", "service": "google"},
+                  {"id": "sheet", "kind": "sheets.create", "title": "Create sheet '{title}'", "needs": ["google"],
+                   "name": "{title}", "csv": "{csv}", "folder": "{folder}"}]},
+    "sheets.update": {
+        "title": "Modify a Google Sheet", "summary": "Append or replace rows in a Sheet; verify the rows.",
+        "params": {"query": "Sheet name", "csv": "CSV rows or file", "mode": "append or replace"},
+        "steps": [{"id": "google", "kind": "integration", "title": "Google Drive access", "service": "google"},
+                  {"id": "sheet", "kind": "sheets.update", "title": "Update sheet '{query}'", "needs": ["google"],
+                   "query": "{query}", "csv": "{csv}", "mode": "{mode}"}]},
+    "code.change": {
+        "title": "Change a codebase", "summary": "Agent edits a repo, a test command verifies, you approve the diff.",
+        "params": {"repo": "Repository path", "change": "What to change", "test": "Command that must pass"},
+        "steps": [{"id": "edit", "kind": "agent", "title": "Edit {repo}", "prompt":
+                   "In the git repository {repo}: {change}. Keep changes minimal, do not commit. Run `{test}` "
+                   "and fix failures. Finish with a summary and `git -C {repo} diff --stat`."},
+                  {"id": "test", "kind": "verify", "title": "Run `{test}`", "needs": ["edit"],
+                   "cmd": "{test}", "cwd": "{repo}"},
+                  {"id": "review", "kind": "approve", "title": "Review the change", "needs": ["test"],
+                   "summary": "Keep the change to {repo}? (`git -C {repo} diff` shows it)"}]},
+    "mark.upload": {
+        "title": "Mark, then upload feedback to Drive",
+        "summary": "Two stages: mark and save the feedback, you approve it, then upload and verify on Drive.",
+        "params": {"folder": "Submission folder", "drive_folder": "Drive folder for the feedback"},
+        "steps": [{"id": "mark", "kind": "template", "template": "mark.submission", "title": "Mark and save",
+                   "params": {"folder": "{folder}", "output": "{folder}/feedback.md"}},
+                  {"id": "review", "kind": "approve", "title": "Approve feedback", "needs": ["mark"],
+                   "summary": "Upload {folder}/feedback.md to Drive folder '{drive_folder}'?"},
+                  {"id": "upload", "kind": "template", "template": "drive.upload", "title": "Upload to Drive",
+                   "needs": ["review"], "params": {"path": "{folder}/feedback.md", "folder": "{drive_folder}"}}]},
+}
+
+
+def fill(value, params):
+    if isinstance(value, str):
+        return re.sub(r"\{(\w+)\}", lambda m: str(params.get(m.group(1), "")), value)
+    if isinstance(value, list):
+        return [fill(v, params) for v in value]
+    if isinstance(value, dict):
+        return {k: fill(v, params) for k, v in value.items()}
+    return value
+
+
+def expand(name, params, prefix="", needs=(), depth=0):
+    """Flatten a template graph. Embedded templates inherit the outer step's
+    dependencies; steps depending on an embedded template wait for all of it."""
+    if depth > 4 or name not in TEMPLATES:
+        raise HTTPException(422, f"Unknown template {name}")
+    out, members = [], {}
+    for raw in TEMPLATES[name]["steps"]:
+        step = fill(raw, params)
+        sid = prefix + step["id"]
+        inner = [n for d in step.get("needs", []) for n in members.get(prefix + d, [prefix + d])]
+        deps = inner or list(needs)
+        if step["kind"] == "template":
+            sub = expand(step["template"], {**params, **step.get("params", {})}, sid + "/", deps, depth + 1)
+            members[sid] = [s["id"] for s in sub]
+            out += sub
+        else:
+            members[sid] = [sid]
+            out.append({**step, "id": sid, "needs": deps, "group": prefix.rstrip("/")})
+    return out
+
+
+def resolve(path):
+    path = os.path.expanduser(path.replace("~", HOME, 1) if path.startswith("~") else path)
+    for host, local in MAPS:
+        if path == host or path.startswith(host + "/"):
+            return local + path[len(host):]
+    return None
+
+
+class Host:
+    """Host filesystem/commands for the containerised brain: mapped volumes
+    first, the host task runner (taskrun) for everything else."""
+    def __init__(self, task_id):
+        self.id = task_id
+        self.local = os.path.join(TASKS_LOCAL, task_id)
+        os.makedirs(self.local, exist_ok=True)
+        # Codex runs on the host as the desktop user; the container writes as
+        # uid 10001 — open the workdir so the agent can git-init/write inside.
+        # (A host-created dir is already ours to use; we just can't chmod it.)
+        try:
+            os.chmod(self.local, 0o777)
+        except PermissionError:
+            pass
+
+    def _exec(self, code, name="step.py"):
+        from server.v1.local_tasks import _taskrun
+        return _taskrun("/exec", {"task_id": self.id, "code": code, "name": name})
+
+    def read(self, path):
+        local = resolve(path)
+        if local and os.path.isfile(local):
+            return open(local, "rb").read()
+        name = "staged-" + os.path.basename(path)
+        self._exec(f"import shutil;shutil.copyfile({json.dumps(os.path.expanduser(path.replace('~', HOME, 1)))}, {json.dumps(name)})")
+        return open(os.path.join(self.local, name), "rb").read()
+
+    def size(self, path):
+        local = resolve(path)
+        if local:
+            return os.path.getsize(local) if os.path.isfile(local) else -1
+        rc, out = self.run(f"stat -c %s {json.dumps(path)}", HOME)
+        return int(out.strip()) if rc == 0 and out.strip().isdigit() else -1
+
+    def write(self, path, data):
+        local = resolve(path)
+        if local:
+            os.makedirs(os.path.dirname(local), exist_ok=True)
+            open(local, "wb").write(data)
+            return
+        name = "out-" + os.path.basename(path)
+        open(os.path.join(self.local, name), "wb").write(data)
+        self._exec(f"import os,shutil;p={json.dumps(path)};os.makedirs(os.path.dirname(p),exist_ok=True);shutil.copyfile({json.dumps(name)},p)")
+
+    def run(self, cmd, cwd):
+        self._exec("import json,subprocess\n"
+                   f"r=subprocess.run({json.dumps(cmd)},shell=True,cwd={json.dumps(cwd or HOME)},capture_output=True,text=True,timeout=280)\n"
+                   "open('verify.json','w').write(json.dumps({'rc':r.returncode,'out':(r.stdout+r.stderr)[-4000:]}))",
+                   name="verify.py")
+        result = json.load(open(os.path.join(self.local, "verify.json")))
+        return result["rc"], result["out"]
+
+
+def text_arg(host, value):
+    v = value.strip()
+    if re.fullmatch(r"[~/][^\n]*\.(md|txt|csv|html)", v):
+        return host.read(v).decode(errors="replace")
+    return value
+
+
+class Interrupt(Exception):
+    pass
+
+
+class Engine:
+    def __init__(self, runtime):
+        self.rt = runtime
+        self.db = runtime.store.db
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, title TEXT, template TEXT, params TEXT,
+            status TEXT, notes TEXT, source TEXT, error TEXT, created REAL, updated REAL);
+        CREATE TABLE IF NOT EXISTS steps (task_id TEXT, id TEXT, ord INTEGER, kind TEXT, title TEXT,
+            spec TEXT, needs TEXT, grp TEXT, status TEXT, progress TEXT, output TEXT, ask TEXT,
+            verified TEXT, updated REAL, PRIMARY KEY(task_id, id));
+        """)
+        self.wake = {}
+        self.workers = {}
+        self.current = {}
+        self.agent_lock = asyncio.Lock()
+
+    # ---- persistence -------------------------------------------------------
+    def task(self, task_id, full=True):
+        row = self.db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "No such task")
+        task = dict(row, params=json.loads(row["params"]), notes=json.loads(row["notes"] or "[]"))
+        if full:
+            task["steps"] = [dict(s, spec=json.loads(s["spec"]), needs=json.loads(s["needs"]))
+                             for s in self.db.execute("SELECT * FROM steps WHERE task_id=? ORDER BY ord", (task_id,))]
+            done = sum(s["status"] == "done" for s in task["steps"])
+            task["progress"] = {"done": done, "total": len(task["steps"])}
+        return task
+
+    def list(self, limit=30):
+        return [self.task(r["id"]) for r in self.db.execute(
+            "SELECT id FROM tasks ORDER BY created DESC LIMIT ?", (limit,))]
+
+    def local_runs(self, limit=20):
+        """Legacy /v1/local-tasks runs (task.json dirs, statuses in the runs
+        table) flattened into the task shape so every client sees one queue."""
+        runs = {r["id"]: r["status"] for r in self.rt.store.runs()}
+        known = {r["id"] for r in self.db.execute("SELECT id FROM tasks")}
+        out = []
+        try:
+            entries = sorted(os.listdir(TASKS_LOCAL), reverse=True)
+        except OSError:
+            return out
+        for entry in entries:
+            workdir = os.path.join(TASKS_LOCAL, entry)
+            meta_path = os.path.join(workdir, "task.json")
+            if not os.path.isfile(meta_path) or entry in known:
+                continue
+            try:
+                meta = json.load(open(meta_path))
+            except (OSError, ValueError):
+                meta = {}
+            files = sorted(os.path.relpath(os.path.join(r, f), workdir)
+                           for r, _d, fs in os.walk(workdir) for f in fs)
+            state = runs.get(entry)
+            if state not in ("queued", "running"):
+                state = ("done" if "result.md" in files else
+                         "failed" if "error.txt" in files else
+                         "cancelled" if state in ("cancelled", "interrupted") else
+                         state or "queued")
+            status = {"queued": "queued", "running": "running", "done": "done",
+                      "failed": "failed"}.get(state, "cancelled")
+            created = meta.get("created_at") or os.path.getmtime(meta_path)
+            out.append({
+                "id": entry, "title": (meta.get("prompt") or entry)[:120],
+                "template": "local.task", "params": {}, "status": status,
+                "notes": [], "source": "local-tasks", "error": "",
+                "created": created, "updated": created, "legacy": True,
+                "files": files,
+                "steps": [{"id": "run", "ord": 0, "kind": "agent", "title": "Agent run",
+                           "spec": {}, "needs": [], "grp": "", "status": status,
+                           "progress": "", "ask": "", "verified": "", "output": "", "updated": created}],
+                "progress": {"done": 1 if status == "done" else 0, "total": 1}})
+        return out[:limit]
+
+    def _set_task(self, task_id, **fields):
+        fields["updated"] = time.time()
+        self.db.execute(f"UPDATE tasks SET {','.join(k + '=?' for k in fields)} WHERE id=?",
+                        (*fields.values(), task_id))
+        self.rt.events.emit("task.updated", task_id, "brain", **{k: v for k, v in fields.items() if k != "updated"})
+
+    def _set_step(self, task_id, step_id, **fields):
+        fields["updated"] = time.time()
+        self.db.execute(f"UPDATE steps SET {','.join(k + '=?' for k in fields)} WHERE task_id=? AND id=?",
+                        (*fields.values(), task_id, step_id))
+        self.rt.events.emit("task.step", task_id, "brain", step=step_id,
+                            **{k: v for k, v in fields.items() if k in ("status", "progress", "ask", "verified")})
+
+    def notify(self, task_id, title, body, level="info"):
+        persona = self.rt.store.persona()
+        if persona.notify == "none" and level != "action":
+            return
+        self.rt.events.emit("notify", task_id, "brain", title=title, body=body[:300], level=level,
+                            targets=["desktop", "browser", "mobile", "watch"])
+
+    # ---- lifecycle ---------------------------------------------------------
+    def recover(self):
+        # A crash may have happened mid-step; never replay side effects blindly.
+        for row in self.db.execute("SELECT task_id,id FROM steps WHERE status='running'").fetchall():
+            self.db.execute("UPDATE steps SET status='pending',progress='interrupted by restart' WHERE task_id=? AND id=?",
+                            tuple(row))
+        self.db.execute("UPDATE tasks SET status='paused',error='Brain restarted — resume to continue' "
+                        "WHERE status IN ('running','queued','waiting')")
+
+    def create(self, template, params, title=None, source="desktop"):
+        steps = expand(template, params)
+        task_id = uuid.uuid4().hex[:12]
+        now = time.time()
+        self.db.execute("BEGIN")
+        try:
+            self.db.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            (task_id, title or fill(TEMPLATES[template]["title"], params), template,
+                             json.dumps(params), "queued", "[]", source, "", now, now))
+            for i, s in enumerate(steps):
+                spec = {k: v for k, v in s.items() if k not in ("id", "kind", "title", "needs", "group")}
+                self.db.execute("INSERT INTO steps VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (task_id, s["id"], i, s["kind"], s.get("title", s["id"]), json.dumps(spec),
+                                 json.dumps(s["needs"]), s["group"], "pending", "", "", "", "", now))
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self.rt.events.emit("task.created", task_id, source, title=title or template)
+        self.start(task_id)
+        return self.task(task_id)
+
+    def start(self, task_id):
+        if task_id in self.workers and not self.workers[task_id].done():
+            return
+        self.wake[task_id] = asyncio.Event()
+        self.workers[task_id] = asyncio.create_task(self._drive(task_id))
+
+    def _poke(self, task_id):
+        if task_id in self.wake:
+            self.wake[task_id].set()
+
+    # ---- controls ----------------------------------------------------------
+    def control(self, task_id, action, text="", step=None, approve=True):
+        task = self.task(task_id)
+        if task["status"] in FINAL and action != "retry":
+            raise HTTPException(409, f"Task is {task['status']}")
+        if action == "pause":
+            self._set_task(task_id, status="paused")
+            self._interrupt(task_id, "paused")
+        elif action == "resume":
+            self._set_task(task_id, status="running", error="")
+            self.start(task_id)
+        elif action == "retry":
+            for s in task["steps"]:
+                if s["status"] in ("failed", "running", "cancelled"):
+                    self._set_step(task_id, s["id"], status="pending", progress="retrying")
+            self._set_task(task_id, status="running", error="")
+            self.start(task_id)
+        elif action == "stop":
+            self._set_task(task_id, status="cancelled", error="Stopped by owner")
+            self._interrupt(task_id, "stopped")
+            for s in task["steps"]:
+                if s["status"] in ("pending", "waiting", "running"):
+                    self._set_step(task_id, s["id"], status="cancelled")
+        elif action == "augment":
+            if not text.strip():
+                raise HTTPException(422, "Add some text")
+            notes = task["notes"] + [{"at": time.time(), "text": text.strip()[:4000]}]
+            self._set_task(task_id, notes=json.dumps(notes))
+            if step == "now":
+                self._interrupt(task_id, "restarting with your note")
+        elif action in ("answer", "approve"):
+            target = next((s for s in task["steps"] if s["id"] == step or (not step and s["status"] == "waiting")), None)
+            if not target or target["status"] != "waiting":
+                raise HTTPException(409, "Nothing is waiting for you")
+            if action == "answer" or target["kind"] == "agent":
+                notes = task["notes"] + [{"at": time.time(), "text": f"Q: {target['ask']}\nA: {text.strip()[:4000]}"}]
+                self._set_task(task_id, notes=json.dumps(notes))
+                self._set_step(task_id, target["id"], status="pending", ask="", progress="answered")
+            elif approve:
+                self._set_step(task_id, target["id"], status="done", ask="", verified="approved by owner",
+                               output=text.strip()[:2000])
+            else:
+                self._set_step(task_id, target["id"], status="failed", ask="", output="Rejected: " + text[:2000])
+                self._set_task(task_id, status="cancelled", error="Rejected by owner at " + target["title"])
+            if self.task(task_id, False)["status"] != "cancelled":
+                self._set_task(task_id, status="running")
+            self.start(task_id)
+        else:
+            raise HTTPException(422, "Unknown action")
+        self._poke(task_id)
+        return self.task(task_id)
+
+    def _interrupt(self, task_id, reason):
+        job = self.current.get(task_id)
+        if job and not job.done():
+            job.cancel()
+            self._cancel_agent()
+
+    @staticmethod
+    def _cancel_agent():
+        url, token = os.getenv("THOTH_CODEX_URL", "").rstrip("/"), os.getenv("THOTH_CODEX_TOKEN", "")
+        if not url:
+            return
+        import urllib.request
+        try:
+            urllib.request.urlopen(urllib.request.Request(url + "/cancel", data=b"{}", method="POST",
+                                   headers={"Authorization": "Bearer " + token}), timeout=5)
+        except Exception:
+            pass
+
+    def integration_ready(self, service):
+        for row in self.db.execute("SELECT DISTINCT task_id FROM steps WHERE kind='integration' AND status='waiting'").fetchall():
+            self._poke(row[0])
+
+    # ---- scheduler ---------------------------------------------------------
+    async def _drive(self, task_id):
+        wake = self.wake[task_id]
+        while True:
+            task = self.task(task_id)
+            if task["status"] in FINAL or task["status"] == "paused":
+                return
+            steps = {s["id"]: s for s in task["steps"]}
+            if any(s["status"] == "failed" for s in steps.values()):
+                failed = next(s for s in steps.values() if s["status"] == "failed")
+                self._set_task(task_id, status="failed", error=f"{failed['title']}: {failed['output'][:300]}")
+                self.notify(task_id, "Task failed", f"{task['title']} — {failed['title']}", "error")
+                return
+            if all(s["status"] == "done" for s in steps.values()):
+                self._set_task(task_id, status="done")
+                links = [s["verified"] for s in steps.values() if s["verified"]]
+                self.notify(task_id, "Task done", f"{task['title']} — verified: {'; '.join(links)[:240]}")
+                return
+            ready = [s for s in steps.values() if s["status"] == "pending"
+                     and all(steps[n]["status"] == "done" for n in s["needs"] if n in steps)]
+            if not ready:
+                waiting = [s for s in steps.values() if s["status"] == "waiting"]
+                self._set_task(task_id, status="waiting" if waiting else "running")
+                wake.clear()
+                try:
+                    await asyncio.wait_for(wake.wait(), 30 if any(s["kind"] == "integration" for s in waiting) else 600)
+                except asyncio.TimeoutError:
+                    pass
+                for s in waiting:
+                    if s["kind"] == "integration" and google.account(self.rt.store):
+                        self._set_step(task_id, s["id"], status="pending")
+                continue
+            if task["status"] != "running":
+                self._set_task(task_id, status="running")
+            step = ready[0]
+            self._set_step(task_id, step["id"], status="running", progress="started")
+            job = asyncio.create_task(self._run(task, step))
+            self.current[task_id] = job
+            try:
+                outcome = await job
+            except asyncio.CancelledError:
+                if self.task(task_id, False)["status"] == "cancelled":
+                    return
+                self._set_step(task_id, step["id"], status="pending", progress="interrupted")
+                continue
+            except google.NeedsGoogle:
+                self._set_step(task_id, step["id"], status="pending")
+                g = next((s for s in steps.values() if s["kind"] == "integration"), None)
+                if g:
+                    self._set_step(task_id, g["id"], status="pending")
+                continue
+            except Exception as exc:
+                outcome = {"status": "failed", "output": f"{type(exc).__name__}: {exc}"[:2000]}
+            finally:
+                self.current.pop(task_id, None)
+            self._set_step(task_id, step["id"], **outcome)
+            if outcome.get("status") == "waiting":
+                kind = "action" if step["kind"] in ("approve", "integration", "agent") else "info"
+                self.notify(task_id, f"{task['title']} needs you", outcome.get("ask", step["title"]), kind)
+
+    # ---- step executors ----------------------------------------------------
+    async def _run(self, task, step):
+        spec, kind = step["spec"], step["kind"]
+        host = Host(task["id"])
+        if kind == "agent":
+            return await self._agent(task, step, host)
+        if kind == "approve":
+            done = [s for s in task["steps"] if s["status"] == "done" and s["output"]]
+            context = "\n".join(f"• {s['title']}: {s['output'][:400]}" for s in done[-3:])
+            return {"status": "waiting", "ask": spec.get("summary", step["title"]) + ("\n" + context if context else "")}
+        if kind == "integration":
+            email = google.account(self.rt.store)
+            if email:
+                return {"status": "done", "verified": f"Google Drive connected as {email}", "output": email}
+            return {"status": "waiting", "ask": "Connect Google Drive so I can continue",
+                    "progress": "needs:google"}
+        return await asyncio.to_thread(getattr(self, "_" + kind.replace(".", "_")), spec, host)
+
+    async def _agent(self, task, step, host):
+        notes = "\n".join(f"- {n['text']}" for n in task["notes"])
+        prompt = "\n".join(filter(None, [
+            "You are the Thothcraft edge agent doing one step of a larger owner task.",
+            f"You run on the owner's machine; home is {HOME}. Read files in place with absolute paths. "
+            f"{HOME}/Thothcraft is the shared writable filesystem ({HOME}/Desktop/marking links into it). "
+            "Never use bash -lc; ~ does not resolve in your sandbox.",
+            f"Overall task: {task['title']}", f"This step: {step['title']}", f"Instructions: {step['spec'].get('prompt', '')}",
+            f"Owner notes and answers (follow them):\n{notes}" if notes else "", ASK_RULE,
+            "Finish with a short Markdown summary of what you produced and where."]))
+        url, token = os.getenv("THOTH_CODEX_URL", "").rstrip("/"), os.getenv("THOTH_CODEX_TOKEN", "")
+        if not url:
+            raise RuntimeError("Local agent unavailable")
+        async with self.agent_lock:
+            self._set_step(task["id"], step["id"], progress="agent starting")
+            poll = asyncio.create_task(self._watch(task["id"], step["id"], url))
+            try:
+                import httpx
+                async with httpx.AsyncClient(timeout=1900, trust_env=False) as client:
+                    r = await client.post(url + "/complete", headers={"Authorization": "Bearer " + token}, json={
+                        "prompt": prompt, "background": False, "effort": "medium",
+                        "cwd": os.path.join(TASKS_HOST, task["id"]), "tools": True})
+            finally:
+                poll.cancel()
+        if r.status_code == 409:
+            raise RuntimeError("Local agent busy with another job — retry shortly")
+        r.raise_for_status()
+        text = r.json().get("text", "").strip()
+        ask = re.search(r"^\s*ASK:\s*(.+)$", text, re.M)
+        if ask:
+            return {"status": "waiting", "ask": ask.group(1).strip()[:1000], "output": text[:4000]}
+        verify = step["spec"].get("verify") or {}
+        problems = []
+        for path in [p for p in verify.get("exists", []) if p.strip()]:
+            size = await asyncio.to_thread(host.size, path)
+            if size < max(1, int(verify.get("min_bytes", 1))):
+                problems.append(f"{path} missing or too small ({size} bytes)")
+        if problems:
+            return {"status": "failed", "output": text[:3000] + "\n\nVerification failed: " + "; ".join(problems)}
+        checked = ", ".join(p for p in verify.get("exists", []) if p.strip())
+        return {"status": "done", "output": text[:6000], "verified": f"{checked} written" if checked else "agent finished",
+                "progress": "done"}
+
+    async def _watch(self, task_id, step_id, url):
+        import httpx
+        last = ""
+        async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
+            while True:
+                await asyncio.sleep(4)
+                try:
+                    activity = (await client.get(url + "/status")).json().get("activity", "")
+                except Exception:
+                    continue
+                if activity and activity != last:
+                    last = activity
+                    self._set_step(task_id, step_id, progress=activity[:200])
+
+    def _verify(self, spec, host):
+        rc, out = host.run(spec["cmd"], spec.get("cwd"))
+        if rc != 0:
+            return {"status": "failed", "output": f"`{spec['cmd']}` exited {rc}\n{out[-2500:]}"}
+        return {"status": "done", "output": out[-2500:], "verified": f"`{spec['cmd']}` passed"}
+
+    def _drive_upload(self, spec, host):
+        data = host.read(spec["path"])
+        drive = google.Drive(self.rt.store)
+        meta = drive.upload(os.path.basename(spec["path"]), data, parent=drive.folder(spec.get("folder")),
+                            mime="text/markdown" if spec["path"].endswith(".md") else "application/octet-stream")
+        remote = drive.meta(meta["id"])
+        local = hashlib.md5(data).hexdigest()
+        if remote.get("md5Checksum") != local:
+            return {"status": "failed", "output": f"Checksum mismatch: local {local}, Drive {remote.get('md5Checksum')}"}
+        return {"status": "done", "output": json.dumps(remote), "verified": f"md5 matches on Drive: {remote.get('webViewLink')}"}
+
+    def _drive_download(self, spec, host):
+        drive = google.Drive(self.rt.store)
+        files = drive.find(spec["query"])
+        if not files:
+            return {"status": "failed", "output": f"No Drive file matches '{spec['query']}'"}
+        f = files[0]
+        export = {google.DOC: ("text/markdown", ".md"), google.SHEET: ("text/csv", ".csv")}.get(f["mimeType"])
+        data = drive.download(f["id"], export[0] if export else None)
+        name = f["name"] + (export[1] if export and not f["name"].endswith(export[1]) else "")
+        path = os.path.join(spec.get("dest") or HOME + "/Downloads", name)
+        host.write(path, data)
+        if f.get("md5Checksum") and hashlib.md5(data).hexdigest() != f["md5Checksum"]:
+            return {"status": "failed", "output": "Downloaded bytes do not match Drive's checksum"}
+        if host.size(path) != len(data):
+            return {"status": "failed", "output": f"{path} was not written completely"}
+        return {"status": "done", "output": json.dumps(f), "verified": f"{path} ({len(data)} bytes) matches Drive"}
+
+    @staticmethod
+    def _contains(haystack, needle):
+        squash = lambda s: re.sub(r"\W+", " ", s).strip().lower()
+        return squash(needle)[:160] in squash(haystack)
+
+    def _docs_create(self, spec, host):
+        text = text_arg(host, spec["text"])
+        drive = google.Drive(self.rt.store)
+        meta = drive.upload(spec["name"], text.encode(), mime="text/plain", parent=drive.folder(spec.get("folder")),
+                            convert_to=google.DOC)
+        back = drive.download(meta["id"], "text/plain").decode("utf-8-sig", errors="replace")
+        if not self._contains(back, text.splitlines()[0] if text.strip() else ""):
+            return {"status": "failed", "output": "Doc was created but its text does not match"}
+        return {"status": "done", "output": json.dumps(meta), "verified": f"Doc text verified: {meta.get('webViewLink')}"}
+
+    def _docs_update(self, spec, host):
+        text = text_arg(host, spec["text"])
+        drive = google.Drive(self.rt.store)
+        docs = [f for f in drive.find(spec["query"]) if f["mimeType"] == google.DOC]
+        if not docs:
+            return {"status": "failed", "output": f"No Google Doc named like '{spec['query']}'"}
+        doc = docs[0]
+        body = text if spec.get("mode") == "replace" else \
+            drive.download(doc["id"], "text/plain").decode("utf-8-sig", errors="replace").rstrip() + "\n\n" + text
+        drive.upload(doc["name"], body.encode(), mime="text/plain", file_id=doc["id"])
+        back = drive.download(doc["id"], "text/plain").decode("utf-8-sig", errors="replace")
+        if not self._contains(back, text.strip().splitlines()[-1] if text.strip() else ""):
+            return {"status": "failed", "output": "Doc update did not land"}
+        return {"status": "done", "output": json.dumps(doc), "verified": f"Doc change verified: {doc.get('webViewLink')}"}
+
+    @staticmethod
+    def _rows(value):
+        return [r for r in csv.reader(io.StringIO(value.strip())) if any(c.strip() for c in r)]
+
+    def _sheets_create(self, spec, host):
+        rows = self._rows(text_arg(host, spec["csv"]))
+        drive = google.Drive(self.rt.store)
+        buf = io.StringIO()
+        csv.writer(buf).writerows(rows)
+        meta = drive.upload(spec["name"], buf.getvalue().encode(), mime="text/csv",
+                            parent=drive.folder(spec.get("folder")), convert_to=google.SHEET)
+        back = self._rows(drive.download(meta["id"], "text/csv").decode("utf-8-sig"))
+        if len(back) != len(rows):
+            return {"status": "failed", "output": f"Sheet has {len(back)} rows, expected {len(rows)}"}
+        return {"status": "done", "output": json.dumps(meta), "verified": f"{len(rows)} rows verified: {meta.get('webViewLink')}"}
+
+    def _sheets_update(self, spec, host):
+        rows = self._rows(text_arg(host, spec["csv"]))
+        drive = google.Drive(self.rt.store)
+        sheets = [f for f in drive.find(spec["query"]) if f["mimeType"] == google.SHEET]
+        if not sheets:
+            return {"status": "failed", "output": f"No Google Sheet named like '{spec['query']}'"}
+        sheet = sheets[0]
+        existing = [] if spec.get("mode") == "replace" else self._rows(drive.download(sheet["id"], "text/csv").decode("utf-8-sig"))
+        merged = existing + rows
+        buf = io.StringIO()
+        csv.writer(buf).writerows(merged)
+        drive.upload(sheet["name"], buf.getvalue().encode(), mime="text/csv", file_id=sheet["id"])
+        back = self._rows(drive.download(sheet["id"], "text/csv").decode("utf-8-sig"))
+        if len(back) != len(merged):
+            return {"status": "failed", "output": f"Sheet has {len(back)} rows, expected {len(merged)}"}
+        return {"status": "done", "output": json.dumps(sheet), "verified": f"{len(merged)} rows verified: {sheet.get('webViewLink')}"}
+
+    async def close(self):
+        jobs = [*self.workers.values(), *self.current.values()]
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+
+
+PLAN_SCHEMA = {"type": "object", "properties": {
+    "template": {"type": "string", "enum": list(TEMPLATES)}, "title": {"type": "string"},
+    "params": {"type": "object"}}, "required": ["template", "params", "title"]}
+
+
+def plan(text):
+    """Map a casual request onto a template graph with the local reasoning model."""
+    from .inference import structured
+    catalog = {k: {"summary": v["summary"], "params": v["params"]} for k, v in TEMPLATES.items()}
+    result = structured(
+        "Choose the single best task template for the owner's request and fill its params. "
+        f"Use absolute paths under {HOME} (Desktop is {HOME}/Desktop). Prefer 'mark.upload' when the owner "
+        "wants marking AND an upload, 'agent.task' when nothing else fits. Title: short imperative.",
+        {"request": text, "templates": catalog}, PLAN_SCHEMA, fast=True)
+    if result.get("template") not in TEMPLATES or not isinstance(result.get("params"), dict):
+        raise HTTPException(422, "Could not plan that request")
+    result["params"] = {k: str(v) for k, v in result["params"].items()}
+    return result

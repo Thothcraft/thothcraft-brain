@@ -5,6 +5,7 @@ from . import cognition
 from .conversation import Conversation
 from .events import Events
 from .scheduler import Scheduler
+from .tasks import Engine
 from .working_context import Store
 
 
@@ -15,6 +16,7 @@ class Runtime:
         self.events = Events(self.store)
         self.conversation = Conversation(self)
         self.scheduler = Scheduler(self)
+        self.tasks = Engine(self)
         self.pending = asyncio.Event()
         self.reasons = set()
         self.reason_lock = asyncio.Lock()
@@ -29,6 +31,7 @@ class Runtime:
     def start(self):
         self.conversation.recover()
         self.scheduler.recover()
+        self.tasks.recover()
         self.worker = asyncio.create_task(self.loop())
         self.trigger("startup")
 
@@ -71,6 +74,11 @@ class Runtime:
             except asyncio.TimeoutError:
                 self.reasons.add("periodic")
                 deadline = time.monotonic() + interval
+            if self.reasons <= {"periodic", "worker"} and self.tasks.agent_lock.locked():
+                # One local GPU: an owner task's agent step outranks background cognition.
+                deadline = time.monotonic() + 120
+                self.pending.clear()
+                continue
             self.pending.clear()
             reasons, self.reasons = self.reasons, set()
             await self._cycle(reasons)
@@ -83,6 +91,7 @@ class Runtime:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await self.tasks.close()
         self.store.db.close()
 
 
