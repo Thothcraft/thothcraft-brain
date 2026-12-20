@@ -14,16 +14,29 @@ enables ``nmcli dev wifi connect`` for genuinely headless boxes.
 Link state lands in ``brainlink.json`` which the brain's
 ``/v1/local/compute-link`` endpoint serves to the app.
 
-Run:  uv run --with dbus-next deploy/edge/brainlink.py
+Run:  uv run --with dbus-next --with bleak deploy/edge/brainlink.py
+
+The daemon is also a *wearable host*: thoth-named wearables it sees
+advertising (``thothcraft-watch-*``, ``thothBuds``, ``thoth`` /
+``thothNecklace`` / ``omi``) get an auto-enrolled managed central link —
+watch links subscribe IMU (stamped ``00030003`` preferred, raw
+``00030002`` fallback) + neighbor-scan ``00040001``; others are
+presence-only. Observations post to
+``$THOTH_BRAIN_API/v1/local/timeline/observations`` under
+``X-Timeline-Key: $THOTH_TIMELINE_INGEST_KEY`` — wearables appear in the
+devices surface and their data lands upstream with no room node needed.
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import socket
+import struct
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -66,6 +79,263 @@ def _lan_ip() -> str:
     except OSError:
         pass
     return "127.0.0.1"
+
+
+def wearable_kind(name: Optional[str]) -> Optional[str]:
+    """Auto-enrollable wearable kinds from the advertised name — the same
+    mapping the apps use (room nodes, brains, ESP/CSI boards are not
+    wearables and never get a central session)."""
+    n = (name or "").lower()
+    if "watch" in n or "infinitime" in n or "pinetime" in n:
+        return "watch"
+    if "buds" in n or "earbud" in n or "gadpod" in n:
+        return "earbuds"
+    if "necklace" in n or "pendant" in n or n in ("thoth", "omi", "thothnecklace"):
+        return "necklace"
+    return None
+
+
+# Watch GATT (InfiniTime + thoth fork) — payload formats mirror
+# firmware/room-node/thoth/bluetooth/pinetime.py.
+WATCH_MOTION = "00030002-78fc-48fe-8e23-433b3a1942d0"
+WATCH_MOTION_STAMPED = "00030003-78fc-48fe-8e23-433b3a1942d0"
+WATCH_SCAN_RESULT = "00040001-78fc-48fe-8e23-433b3a1942d0"
+_G_SCALE = 1024.0
+IMU_WINDOW_S = 2.0
+IMU_MAX_SAMPLES = 32
+
+
+class ObsEmitter:
+    """Batches timeline observations → POST /v1/local/timeline/observations
+    on the edge brain. Thread-safe append; one flusher task."""
+
+    def __init__(self) -> None:
+        self.api = os.environ.get("THOTH_BRAIN_API", "http://127.0.0.1:18000").rstrip("/")
+        self.key = os.environ.get("THOTH_TIMELINE_INGEST_KEY", "")
+        self._queue: List[Dict[str, Any]] = []
+        self._lock = threading.Lock()
+
+    def emit(self, device: str, kind: str, label: str,
+             detail: Optional[str] = None) -> None:
+        if not device or not self.key:
+            return
+        import datetime as _dt
+        obs = {
+            "id": hashlib.sha256(
+                f"{device}{kind}{time.time()}{label}".encode()
+            ).hexdigest()[:24],
+            "ts": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            "kind": kind,
+            "device": device,
+            "label": label[:500],
+            "source_id": "brainlink:hci0",
+        }
+        if detail:
+            obs["detail"] = detail[:2000]
+        with self._lock:
+            self._queue.append(obs)
+
+    async def run(self) -> None:
+        import urllib.request
+        while True:
+            await asyncio.sleep(10)
+            with self._lock:
+                batch, self._queue = self._queue[:500], self._queue[500:]
+            if not batch:
+                continue
+            try:
+                req = urllib.request.Request(
+                    f"{self.api}/v1/local/timeline/observations",
+                    data=json.dumps({"observations": batch}).encode(),
+                    headers={"X-Timeline-Key": self.key,
+                             "Content-Type": "application/json"})
+                await asyncio.to_thread(urllib.request.urlopen, req, timeout=10)
+            except Exception as exc:
+                log.debug("observation POST failed: %s", exc)
+                with self._lock:  # requeue — drop oldest beyond bound
+                    self._queue = batch + self._queue[:1000]
+
+
+class ImuWindowBuffer:
+    def __init__(self) -> None:
+        self.xs: List[float] = []
+        self.ys: List[float] = []
+        self.zs: List[float] = []
+        self.first_ts: Optional[float] = None
+        self.last_ts: Optional[float] = None
+        self.dropped = 0
+
+    def add(self, x: float, y: float, z: float, ts: float) -> None:
+        if self.first_ts is None:
+            self.first_ts = ts
+        self.xs.append(x)
+        self.ys.append(y)
+        self.zs.append(z)
+        self.last_ts = ts
+
+    def ready(self, now: float) -> bool:
+        return self.first_ts is not None and now - self.first_ts >= IMU_WINDOW_S
+
+    def flush(self) -> Optional[Dict[str, Any]]:
+        n = len(self.xs)
+        if n == 0 or self.first_ts is None or self.last_ts is None:
+            return None
+        span = max(self.last_ts - self.first_ts, 1e-3)
+        value: Dict[str, Any] = {
+            "rate_hz": round(n / span, 1), "samples": n,
+            "axes": {"x": self.xs[:IMU_MAX_SAMPLES],
+                     "y": self.ys[:IMU_MAX_SAMPLES],
+                     "z": self.zs[:IMU_MAX_SAMPLES]}}
+        if self.dropped:
+            value["dropped"] = self.dropped
+        self.__init__()
+        return value
+
+
+def _parse_motion_stamped(data: bytes):
+    if len(data) < 11:
+        return None
+    x, y, z, tick_ms, seq = struct.unpack_from("<hhhIB", data, 0)
+    return x / _G_SCALE, y / _G_SCALE, z / _G_SCALE, tick_ms, seq
+
+
+def _parse_motion(data: bytes):
+    if len(data) < 6:
+        return None
+    x, y, z = struct.unpack_from("<hhh", data, 0)
+    return x / _G_SCALE, y / _G_SCALE, z / _G_SCALE
+
+
+def _parse_scan_results(data: bytes):
+    if len(data) < 2:
+        return []
+    n, stride, out = data[1], 16, []
+    for i in range(n):
+        off = 2 + i * stride
+        if off + stride > len(data):
+            break
+        mac = ":".join(f"{b:02X}" for b in data[off:off + 6])
+        (rssi,) = struct.unpack_from("<b", data, off + 6)
+        name_len = data[off + 7]
+        name = (data[off + 8:off + 8 + name_len].decode("utf-8", "replace")
+                if name_len else None)
+        out.append((mac, rssi, name))
+    return out
+
+
+class WearableSession:
+    """One wearable held as BLE central with reconnect-on-drop — the same
+    contract room1's enrolled links honor, so the wrist works without a
+    room node. Watch links stream IMU + neighbor-scan; other wearables
+    are presence-only."""
+
+    def __init__(self, addr: str, name: str, kind: str,
+                 emitter: ObsEmitter) -> None:
+        self.addr, self.name, self.kind = addr, name, kind
+        self._emit = emitter
+        self._task: Optional[asyncio.Task] = None
+        self.connected = False
+        self._buf = ImuWindowBuffer()
+        self._stamped_seen = False
+        self._last_seq: Optional[int] = None
+
+    def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.ensure_future(self._run())
+
+    def _presence(self, up: bool) -> None:
+        self._emit.emit(
+            self.name, "ble.presence",
+            ("link up via brainlink" if up else "link down") +
+            f" ({self.kind})", None)
+
+    def _on_motion_stamped(self, _h, data: bytearray) -> None:
+        p = _parse_motion_stamped(bytes(data))
+        if p is None:
+            return
+        x, y, z, _tick, seq = p
+        if self._last_seq is not None:
+            gap = (seq - self._last_seq - 1) & 0xFF
+            self._buf.dropped += gap
+        self._last_seq = seq
+        self._stamped_seen = True
+        self._feed(x, y, z)
+
+    def _on_motion(self, _h, data: bytearray) -> None:
+        if self._stamped_seen:  # stamped stream covers it — drop dupes
+            return
+        p = _parse_motion(bytes(data))
+        if p is not None:
+            self._feed(*p)
+
+    def _feed(self, x: float, y: float, z: float) -> None:
+        now = time.time()
+        self._buf.add(x, y, z, now)
+        if self._buf.ready(now):
+            w = self._buf.flush()
+            if w:
+                self._emit.emit(self.name, "imu.window",
+                                f"motion {w['rate_hz']}Hz "
+                                f"n={w['samples']}",
+                                json.dumps(w))
+
+    def _on_scan(self, _h, data: bytearray) -> None:
+        for mac, rssi, name in _parse_scan_results(bytes(data)):
+            self._emit.emit(self.name, "ble.rssi",
+                            f"saw {name or mac} {rssi}dBm",
+                            json.dumps({"mac": mac, "rssi": rssi,
+                                        "name": name}))
+
+    async def _subscribe(self, client: Any) -> None:
+        uuids = {c.uuid.lower() for s in client.services
+                 for c in s.characteristics}
+        if WATCH_MOTION_STAMPED in uuids:
+            try:
+                await client.start_notify(
+                    WATCH_MOTION_STAMPED, self._on_motion_stamped)
+            except Exception as exc:
+                log.debug("stamped motion subscribe: %s", exc)
+        if WATCH_MOTION in uuids:
+            try:
+                await client.start_notify(WATCH_MOTION, self._on_motion)
+            except Exception as exc:
+                log.debug("raw motion subscribe: %s", exc)
+        if WATCH_SCAN_RESULT in uuids:
+            try:
+                await client.start_notify(WATCH_SCAN_RESULT, self._on_scan)
+            except Exception as exc:
+                log.debug("scan-result subscribe: %s", exc)
+
+    async def _run(self) -> None:
+        backoff = 5.0
+        while True:
+            try:
+                from bleak import BleakClient
+                # Direct-by-address: the observer's own discovery keeps the
+                # device hot in BlueZ's cache, and the controller waits out
+                # sparse advert windows during the connect timeout — a
+                # fresh find_device_by_address scan would miss them.
+                async with BleakClient(self.addr, timeout=30.0) as client:
+                    self.connected = True
+                    backoff = 5.0
+                    self._presence(True)
+                    log.info("wearable link up: %s (%s)",
+                             self.name, self.addr)
+                    if self.kind == "watch":
+                        await self._subscribe(client)
+                    while client.is_connected:
+                        await asyncio.sleep(2)
+                    self.connected = False
+                    self._presence(False)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                if self.connected:
+                    self._presence(False)
+                self.connected = False
+                log.debug("wearable %s: %s", self.name, exc)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 60.0)
 
 
 def _device_id() -> str:
@@ -224,6 +494,11 @@ class GattApp:
 
     def __init__(self, link: Brainlink) -> None:
         self.link = link
+        self.emitter = ObsEmitter()
+        # addr → WearableSession for auto-enrolled wearables (watch,
+        # necklace, earbuds): room1-independent central hosting.
+        self.wearables: Dict[str, WearableSession] = {}
+        self._adv_emit: Dict[str, float] = {}  # addr → last advert-relay ts
         self._bus = None
         self._status_char = None
         self._adv_path = "/org/thoth/brainlink/adv"
@@ -523,6 +798,27 @@ class GattApp:
                         if first:
                             log.info("thoth device discovered: %s (%s)",
                                      name, addr)
+                        kind = wearable_kind(name)
+                        if kind == "watch" and addr not in self.wearables:
+                            # Central link only for stream sources — a held
+                            # link on a single-connection wearable would
+                            # block the phone app from reaching it.
+                            sess = WearableSession(
+                                addr, name or addr, kind, self.emitter)
+                            self.wearables[addr] = sess
+                            sess.start()
+                            log.info("auto-enrolling %s as %s (%s)",
+                                     name, kind, addr)
+                        elif kind:
+                            # Advert-relayed presence for link-free kinds —
+                            # throttled so a chatty advert doesn't flood
+                            # the timeline.
+                            last = self._adv_emit.get(addr, 0)
+                            if time.time() - last > 60:
+                                self._adv_emit[addr] = time.time()
+                                self.emitter.emit(
+                                    name or addr, "ble.rssi",
+                                    f"{kind} nearby {rssi}dBm", None)
             except Exception as exc:
                 log.debug("observer poll failed: %s", exc)
             self.link.persist()  # refresh seen ages/state every pass
@@ -542,6 +838,7 @@ async def main() -> None:
             await asyncio.sleep(5)
     log.info("state=%s — waiting for room-node commissioning writes",
              link.state)
+    asyncio.create_task(app.emitter.run())
     while True:  # keep the dbus connection alive; periodic status pings
         await asyncio.sleep(30)
         app._emit_status()
