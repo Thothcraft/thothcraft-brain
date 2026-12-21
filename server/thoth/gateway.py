@@ -184,7 +184,7 @@ class TaskControl(BaseModel):
     action: Literal["pause", "resume", "stop", "retry", "augment", "answer", "approve"]
     text: str = Field("", max_length=8000)
     step: str | None = Field(None, max_length=200)
-    approve: bool = True
+    approve: bool | None = None
 
 
 @router.get("/templates")
