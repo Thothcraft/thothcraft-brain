@@ -344,20 +344,28 @@ class Engine:
             self.wake[task_id].set()
 
     # ---- controls ----------------------------------------------------------
-    def control(self, task_id, action, text="", step=None, approve=True):
+    def control(self, task_id, action, text="", step=None, approve=None):
         task = self.task(task_id)
-        if task["status"] in FINAL and action != "retry":
-            raise HTTPException(409, f"Task is {task['status']}")
+        status = task["status"]
+        if status in FINAL and not (status == "failed" and action == "retry"):
+            raise HTTPException(409, f"Task is {status}")
         if action == "pause":
+            if status == "paused":
+                return task
             self._set_task(task_id, status="paused")
             self._interrupt(task_id, "paused")
         elif action == "resume":
+            if status != "paused":
+                raise HTTPException(409, "Only paused tasks can resume")
             self._set_task(task_id, status="running", error="")
             self.start(task_id)
         elif action == "retry":
+            if status != "failed":
+                raise HTTPException(409, "Only failed tasks can retry")
             for s in task["steps"]:
-                if s["status"] in ("failed", "running", "cancelled"):
-                    self._set_step(task_id, s["id"], status="pending", progress="retrying")
+                if s["status"] == "failed":
+                    self._set_step(task_id, s["id"], status="pending", progress="retrying",
+                                   output="", ask="", verified="")
             self._set_task(task_id, status="running", error="")
             self.start(task_id)
         elif action == "stop":
@@ -374,13 +382,23 @@ class Engine:
             if step == "now":
                 self._interrupt(task_id, "restarting with your note")
         elif action in ("answer", "approve"):
-            target = next((s for s in task["steps"] if s["id"] == step or (not step and s["status"] == "waiting")), None)
-            if not target or target["status"] != "waiting":
-                raise HTTPException(409, "Nothing is waiting for you")
-            if action == "answer" or target["kind"] == "agent":
+            if status == "paused":
+                raise HTTPException(409, "Resume the task before responding")
+            waiting = [s for s in task["steps"] if s["status"] == "waiting" and (step is None or s["id"] == step)]
+            if len(waiting) != 1:
+                raise HTTPException(409, "Specify exactly one waiting step")
+            target = waiting[0]
+            required_kind = "agent" if action == "answer" else "approve"
+            if target["kind"] != required_kind:
+                raise HTTPException(409, "This action cannot satisfy the waiting step")
+            if action == "answer":
+                if not text.strip():
+                    raise HTTPException(422, "An answer is required")
                 notes = task["notes"] + [{"at": time.time(), "text": f"Q: {target['ask']}\nA: {text.strip()[:4000]}"}]
                 self._set_task(task_id, notes=json.dumps(notes))
                 self._set_step(task_id, target["id"], status="pending", ask="", progress="answered")
+            elif approve is None:
+                raise HTTPException(422, "An explicit approval decision is required")
             elif approve:
                 self._set_step(task_id, target["id"], status="done", ask="", verified="approved by owner",
                                output=text.strip()[:2000])
@@ -445,8 +463,11 @@ class Engine:
                     await asyncio.wait_for(wake.wait(), 30 if any(s["kind"] == "integration" for s in waiting) else 600)
                 except asyncio.TimeoutError:
                     pass
-                for s in waiting:
-                    if s["kind"] == "integration" and google.account(self.rt.store):
+                current = self.task(task_id)
+                if current["status"] in (*FINAL, "paused"):
+                    return
+                for s in current["steps"]:
+                    if s["status"] == "waiting" and s["kind"] == "integration" and google.account(self.rt.store):
                         self._set_step(task_id, s["id"], status="pending")
                 continue
             if task["status"] != "running":
@@ -472,6 +493,8 @@ class Engine:
                 outcome = {"status": "failed", "output": f"{type(exc).__name__}: {exc}"[:2000]}
             finally:
                 self.current.pop(task_id, None)
+            if self.task(task_id, False)["status"] == "cancelled":
+                return
             self._set_step(task_id, step["id"], **outcome)
             if outcome.get("status") == "waiting":
                 kind = "action" if step["kind"] in ("approve", "integration", "agent") else "info"
