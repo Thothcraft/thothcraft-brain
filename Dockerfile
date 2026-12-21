@@ -11,7 +11,7 @@ WORKDIR /app
 
 # Install build dependencies only
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
+    gcc git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy and install Python dependencies

@@ -173,8 +173,8 @@ def test_bundle_states_carry_age_and_estimator(db):
 
 
 def test_bundle_capabilities_reflect_live_sensors(db):
-    """Occupancy is answerable via live BLE evidence; with no evidence
-    the task is unavailable and names what would enable it."""
+    """BLE/IMU establish radio and activity capabilities, not occupancy.
+    Occupancy needs independent room evidence such as radar."""
     session, _ = db
     bundle = cb.build_bundle(session, 1, T0)
     cap = {c["task"]: c for c in bundle["capabilities"]}
@@ -187,8 +187,13 @@ def test_bundle_capabilities_reflect_live_sensors(db):
     session.commit()
     bundle = cb.build_bundle(session, 1, T0)
     cap = {c["task"]: c for c in bundle["capabilities"]}
+    assert cap["occupancy"]["status"] == "unavailable"
+    assert cap["radio_presence"]["status"] == "available"
+    assert "ble" in cap["radio_presence"]["have"]
+    _evidence(session, n=1, key="radar.features.v1")
+    cap = {c["task"]: c for c in cb.build_bundle(session, 1, T0)["capabilities"]}
     assert cap["occupancy"]["status"] == "available"
-    assert "ble" in cap["occupancy"]["have"]
+    assert "radar" in cap["occupancy"]["have"]
     assert cap["activity_gesture"]["status"] == "available"
     # imu live but no app.focus evidence → all-of task still missing
     assert cap["activity_context"]["status"] == "unavailable"
@@ -224,9 +229,8 @@ def test_repeated_identical_builds_are_stable(db):
     session, _ = db
     for i in range(4):
         cb.run_build(session, 1, now=T0 + i * 60, llm=lambda b: _proposal())
-    # 3 proposal edges + seeded anchors: owner→home, dev-1 owned_by,
-    # dev-1 located_in assumption (ended once the proposal places it).
-    assert session.query(ContextRelationship).count() == 6
+    # 3 proposal edges + 2 seeded anchors; ownership is not placement.
+    assert session.query(ContextRelationship).count() == 5
     assert len(_active_rel(session, "person:gad", "located_in")) == 1
     # dev-1 + person:gad + place:living-room + activity:sitting +
     # the two seeded anchors (person:owner, place:home)
@@ -536,10 +540,8 @@ def test_confirmed_device_entity_seed_preserves_user_name(db):
     assert dev.name == "front-door"               # seed can't clobber it
 
 
-def test_seed_creates_ownership_and_placement_edges(db):
-    """Every registry device gets owned_by -> person:owner (registry
-    fact) and located_in -> the owner's place (low-confidence
-    assumption) — real editable map edges, not prompt assertions."""
+def test_seed_creates_ownership_but_not_device_placement(db):
+    """Registry ownership must not imply physical device placement."""
     session, _ = db
     cb.seed_devices(session, 1, T0)
     by = {(r.subject, r.predicate): r
@@ -547,17 +549,18 @@ def test_seed_creates_ownership_and_placement_edges(db):
     own = by[("device:dev-1", "owned_by")]
     assert own.object == "person:owner"
     assert own.source == "registry"
-    loc = by[("device:dev-1", "located_in")]
-    assert loc.object == "place:home"
-    assert loc.confidence == 0.5 and loc.source == "assumption"
+    assert ("device:dev-1", "located_in") not in by
     assert by[("person:owner", "located_in")].object == "place:home"
 
 
-def test_seed_placement_follows_owner_place(db):
-    """Assumption placement migrates with the owner's located_in — a
-    move inferred upstream re-places every assumed device."""
+def test_seed_placement_does_not_follow_owner_place(db):
+    """Moving the owner does not prove movement of any device."""
     session, _ = db
     cb.seed_devices(session, 1, T0)
+    # Migrate away older versions' unsupported device placement assumptions.
+    session.add(ContextRelationship(
+        user_id=1, subject="device:dev-1", predicate="located_in",
+        object="place:home", valid_from=T0, confidence=0.5, source="assumption"))
     session.add(ContextRelationship(
         user_id=1, subject="person:owner", predicate="located_in",
         object="place:office", valid_from=T0, confidence=0.9,
@@ -565,7 +568,7 @@ def test_seed_placement_follows_owner_place(db):
     session.commit()
     cb.seed_devices(session, 1, T0 + 60)
     assert [r.object for r in _active_rel(
-        session, "device:dev-1", "located_in")] == ["place:office"]
+        session, "device:dev-1", "located_in")] == []
     # The owner's evidence edge stays the only owner placement.
     assert {r.object for r in _active_rel(
         session, "person:owner", "located_in")} == {"place:office"}

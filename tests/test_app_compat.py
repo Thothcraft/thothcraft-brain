@@ -92,18 +92,19 @@ def test_activity_timeline_merges_devices(client):
 
 
 def test_local_task_runs_only_for_enrolled_owner(client, monkeypatch):
-    from server.v1 import app_compat
+    from server.v1 import local_tasks
 
     monkeypatch.setenv('BRAIN_PROFILE', 'edge')
     monkeypatch.setenv('THOTH_LOCAL_OWNER_ID', '1')
     payload = {'prompt': 'Summarize the file', 'inputs': [{'name': 'note.txt', 'text': 'Notes'}]}
 
-    def complete(task):
+    def schedule(user, task):
+        assert user.userId == 1
         assert task.inputs[0].text == 'Notes'
-        return {'filename': 'result.md', 'content': '# Notes', 'model': 'local'}
+        return {'task_id': 'task-1', 'state': 'queued'}
 
-    monkeypatch.setattr(app_compat, 'run_task', complete)
-    assert client.post('/v1/local-tasks/run', json=payload).json()['content'] == '# Notes'
+    monkeypatch.setattr(local_tasks, 'schedule_user_task', schedule)
+    assert client.post('/v1/local-tasks/run', json=payload).json()['task_id'] == 'task-1'
 
     client.state['uid'] = 2
     assert client.post('/v1/local-tasks/run', json=payload).status_code == 404
@@ -112,24 +113,41 @@ def test_local_task_runs_only_for_enrolled_owner(client, monkeypatch):
     assert client.post('/v1/local-tasks/run', json=payload).status_code == 404
 
 
-def test_local_chat_attachment_is_owned_and_used_by_ask(client, monkeypatch):
-    from server.v1 import app_compat
+def test_local_chat_attachment_is_owned_and_used_by_ask(client, monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+    from server.thoth import inference, runtime
+    from server.thoth.runtime import Runtime
 
     monkeypatch.setenv("BRAIN_PROFILE", "edge")
     monkeypatch.setenv("THOTH_LOCAL_OWNER_ID", "1")
-    response = client.post("/v2/files", files={"files": ("inventory.txt", b"Seven blue mugs", "text/plain")})
-    assert response.status_code == 200
-    file_id = response.json()[0]["id"]
-    assert "text" not in response.json()[0]
+    monkeypatch.delenv("THOTH_LOCAL_OWNER_FIREBASE_UID", raising=False)
 
-    def complete(messages):
-        assert any("Seven blue mugs" in message["content"] for message in messages)
-        return "local", "Seven"
+    @asynccontextmanager
+    async def lifespan(_):
+        rt = Runtime(1, tmp_path)
+        monkeypatch.setattr(runtime, "_current", rt)
+        try:
+            yield
+        finally:
+            await rt.close()
 
-    monkeypatch.setattr(app_compat, "local_completion", complete)
-    answer = client.post("/v2/messages", json={"text": "What does this say?", "file_ids": [file_id]})
-    assert answer.status_code == 200
-    assert answer.text.startswith("done:")
+    client.app.router.lifespan_context = lifespan
+    seen = []
+    async def complete(messages):
+        seen.extend(messages)
+        yield "Seven"
 
-    client.state["uid"] = 2
-    assert client.post("/v2/files", files={"files": ("private.txt", b"private", "text/plain")}).status_code == 404
+    monkeypatch.setattr(inference, "stream", complete)
+    with client:
+        response = client.post("/v2/files", files={"files": ("inventory.txt", b"Seven blue mugs", "text/plain")})
+        assert response.status_code == 200
+        file_id = response.json()[0]["id"]
+        assert "text" not in response.json()[0]
+        answer = client.post("/v2/messages", json={"text": "What does this say?", "file_ids": [file_id]})
+        assert answer.status_code == 200
+        assert "done:" in answer.text and "Seven" in answer.text
+        assert any("Seven blue mugs" in message["content"] for message in seen)
+
+        client.state["uid"] = 2
+        assert client.post("/v2/files", files={"files": ("private.txt", b"private", "text/plain")}).status_code == 404
+        assert client.post("/v2/messages", json={"text": "Read another user's file", "file_ids": [file_id]}).status_code == 403

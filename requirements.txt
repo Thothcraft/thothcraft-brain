@@ -30,3 +30,5 @@ requests
 python-dotenv
 email-validator
 stripe>=15.0.0,<16.0.0
+# Shared expression evaluator used by server/automation.py.
+whispy @ git+https://github.com/Thothcraft/whispy@b270783c261383cbbd89969d5b8c4ba858bd3736#subdirectory=packages/whispy
