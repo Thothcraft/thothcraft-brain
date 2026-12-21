@@ -31,7 +31,7 @@ class RunnerTest(unittest.IsolatedAsyncioTestCase):
         runner = self.make_runner()
         background_started = asyncio.Event()
 
-        async def model(prompt, effort, schema):
+        async def model(prompt, effort, schema, *, cwd=None, tools=False):
             if prompt == "report":
                 background_started.set()
                 await asyncio.Future()
@@ -39,7 +39,7 @@ class RunnerTest(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(runner, "run", model):
             report = asyncio.create_task(runner.complete("report", True))
-            await background_started.wait()
+            await asyncio.wait_for(background_started.wait(), timeout=2)
             self.assertEqual(await runner.complete("chat", False), "chat")
             with self.assertRaises(runner_module.Busy):
                 await report
@@ -49,7 +49,7 @@ class RunnerTest(unittest.IsolatedAsyncioTestCase):
         runner = self.make_runner()
         attempts = []
 
-        async def turn(endpoint, prompt, effort, schema):
+        async def turn(endpoint, prompt, effort, schema, *, cwd=None, tools=False):
             attempts.append(endpoint)
             if endpoint == runner.backends[0]:
                 raise RuntimeError("unavailable")
@@ -66,7 +66,7 @@ class RunnerTest(unittest.IsolatedAsyncioTestCase):
         runner = self.make_runner()
         attempts = []
 
-        async def turn(endpoint, prompt, effort, schema):
+        async def turn(endpoint, prompt, effort, schema, *, cwd=None, tools=False):
             attempts.append(endpoint)
             raise RuntimeError("unavailable")
 
