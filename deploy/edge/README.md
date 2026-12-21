@@ -6,6 +6,24 @@ Local sessions, activity, conversation transcripts, and fleet state share the
 existing Brain APIs. PostgreSQL and the model server have no published ports.
 The Railway deployment configuration is independent of this project.
 
+## Install on any Linux desktop (`install.sh`)
+
+`install.sh` sets up the whole stack on a networked Linux desktop — no BLE
+provisioning of the host needed. It checks Docker/uv/BlueZ, generates `.env`
+secrets, binds the API to `0.0.0.0` so LAN users can reach it, installs the
+`thoth-brainlink` user service (sense nodes and wearables are autodiscovered),
+and starts the Compose stack. Internet access is required for sign-in/OAuth.
+
+```sh
+bash deploy/edge/install.sh          # from inside the repo — runs in place
+bash deploy/edge/install.sh --uplink # also pair this brain with the cloud
+```
+
+Run it outside the repo and it clones `Thothcraft/thothcraft-brain` to
+`~/thothcraft/thothcraft-brain` first (`--repo-dir` overrides). Re-running is
+safe: existing `.env`/`inference.env` values are preserved. The steps below
+document the equivalent manual setup.
+
 ## Start
 
 From this directory, copy `.env.example` to `.env`. Generate separate values
