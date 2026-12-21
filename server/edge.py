@@ -372,9 +372,30 @@ class SshTargetBody(BaseModel):
     addresses: list[str] = Field(min_length=1, max_length=8)
     port: int = Field(default=22, ge=1, le=65535)
     device_name: str = Field(default="", max_length=128)
+    host_public_keys: list[str] = Field(default_factory=list, max_length=8)
 
 
 _SSH_TARGETS_FILE = "ssh-targets.json"
+_KNOWN_HOSTS_FILE = "known_hosts"
+
+
+def _write_known_hosts(targets: dict) -> None:
+    """Pin every registered host key for its reported addresses — the brain
+    then ssh's with StrictHostKeyChecking=yes and no trust-on-first-use."""
+    d = _ssh_state_dir()
+    lines = []
+    for t in targets.values():
+        port = t.get("port", 22)
+        for key in t.get("host_public_keys") or []:
+            parts = key.split()
+            if len(parts) < 2 or not parts[0].startswith(("ssh-", "ecdsa-")):
+                continue
+            for addr in t.get("addresses") or []:
+                host = f"[{addr}]:{port}" if port != 22 else addr
+                lines.append(f"{host} {parts[0]} {parts[1]}")
+    path = d / _KNOWN_HOSTS_FILE
+    path.write_text("\n".join(sorted(set(lines))) + ("\n" if lines else ""))
+    path.chmod(0o600)
 
 
 @app.post("/v1/edge/devices/ssh", status_code=201)
@@ -390,10 +411,15 @@ def register_ssh_target(body: SshTargetBody, user: User = Depends(local_owner)):
         "ssh_user": body.ssh_user,
         "addresses": [a for a in body.addresses if re.fullmatch(r"[0-9a-fA-F:.%]+", a)],
         "port": body.port,
+        "host_public_keys": [
+            k for k in body.host_public_keys
+            if k.split() and k.split()[0].startswith(("ssh-", "ecdsa-"))
+        ],
         "registered_at": _now(),
     }
     path.write_text(_json.dumps(targets, indent=2))
     path.chmod(0o600)
+    _write_known_hosts(targets)
     return {"registered": True}
 
 
@@ -401,6 +427,14 @@ def register_ssh_target(body: SshTargetBody, user: User = Depends(local_owner)):
 def list_ssh_targets(user: User = Depends(local_owner)):
     import json as _json
     try:
-        return {"targets": _json.loads((_ssh_state_dir() / _SSH_TARGETS_FILE).read_text())}
+        targets = _json.loads((_ssh_state_dir() / _SSH_TARGETS_FILE).read_text())
     except (OSError, ValueError):
-        return {"targets": {}}
+        targets = {}
+    key, kh = _brain_keypair()[0], _ssh_state_dir() / _KNOWN_HOSTS_FILE
+    for name, t in targets.items():
+        addr = (t.get("addresses") or [""])[0]
+        t["connect"] = (
+            f"ssh -i {key} -o UserKnownHostsFile={kh} -o StrictHostKeyChecking=yes "
+            f"{t.get('ssh_user')}@{addr} -p {t.get('port', 22)}"
+        ) if addr else None
+    return {"targets": targets}
