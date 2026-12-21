@@ -329,3 +329,78 @@ async def screen_ocr(request: Request, _user: User = Depends(local_owner)):
         raise HTTPException(415, "Send a PNG or JPEG screenshot")
     image = await bounded_body(request, 8 * 1024 * 1024)
     return {"text": await asyncio.to_thread(read_screen_text, image)}
+
+
+# --- Remote access (edge brain -> signed-in desktops) ------------------------
+
+def _ssh_state_dir() -> Path:
+    d = Path(os.getenv("THOTH_STATE_DIR", "/data/thoth")) / "ssh"
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return d
+
+
+def _brain_keypair() -> tuple[Path, Path]:
+    """Generate the brain's ed25519 keypair once; return (private, public)."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    d = _ssh_state_dir()
+    priv, pub = d / "id_ed25519", d / "id_ed25519.pub"
+    if not priv.exists() or not pub.exists():
+        key = Ed25519PrivateKey.generate()
+        priv.write_bytes(key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.OpenSSH,
+            serialization.NoEncryption()))
+        priv.chmod(0o600)
+        pub.write_bytes(key.public_key().public_bytes(
+            serialization.Encoding.OpenSSH,
+            serialization.PublicFormat.OpenSSH) + b" thothcraft-edge-brain\n")
+    return priv, pub
+
+
+@app.get("/v1/edge/ssh-public-key")
+def edge_ssh_public_key(user: User = Depends(local_owner)):
+    """The brain's SSH public key — signed-in desktops install it so the brain
+    can reach them over SSH for remote automation."""
+    _, pub = _brain_keypair()
+    return {"public_key": pub.read_text().strip()}
+
+
+class SshTargetBody(BaseModel):
+    ssh_user: str = Field(min_length=1, max_length=64)
+    addresses: list[str] = Field(min_length=1, max_length=8)
+    port: int = Field(default=22, ge=1, le=65535)
+    device_name: str = Field(default="", max_length=128)
+
+
+_SSH_TARGETS_FILE = "ssh-targets.json"
+
+
+@app.post("/v1/edge/devices/ssh", status_code=201)
+def register_ssh_target(body: SshTargetBody, user: User = Depends(local_owner)):
+    """Desktop reports an SSH endpoint it enabled for the brain."""
+    import json as _json
+    path = _ssh_state_dir() / _SSH_TARGETS_FILE
+    try:
+        targets = _json.loads(path.read_text())
+    except (OSError, ValueError):
+        targets = {}
+    targets[body.device_name or body.ssh_user] = {
+        "ssh_user": body.ssh_user,
+        "addresses": [a for a in body.addresses if re.fullmatch(r"[0-9a-fA-F:.%]+", a)],
+        "port": body.port,
+        "registered_at": _now(),
+    }
+    path.write_text(_json.dumps(targets, indent=2))
+    path.chmod(0o600)
+    return {"registered": True}
+
+
+@app.get("/v1/edge/devices/ssh")
+def list_ssh_targets(user: User = Depends(local_owner)):
+    import json as _json
+    try:
+        return {"targets": _json.loads((_ssh_state_dir() / _SSH_TARGETS_FILE).read_text())}
+    except (OSError, ValueError):
+        return {"targets": {}}
