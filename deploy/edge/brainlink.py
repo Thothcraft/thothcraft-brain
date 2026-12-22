@@ -627,7 +627,10 @@ class GattApp:
             }},
             self._adv_path: {LE_ADVERTISEMENT: {
                 "Type": Variant("s", "peripheral"),
-                "ServiceUUIDs": Variant("as", [SVC_UUID]),
+                # Keep the advert <=31 bytes so BlueZ emits a LEGACY
+                # PDU — extended adverts are invisible to legacy-only
+                # radios (Pi3 BCM43438), which is how room1 finds us.
+                # Service UUID stays out: room1 matches on LocalName.
                 "LocalName": Variant("s", ADV_NAME),
                 "Includes": Variant("as", ["tx-power"]),
             }},
