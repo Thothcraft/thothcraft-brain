@@ -642,6 +642,19 @@ async def report_forever():
         await asyncio.sleep(5)
 
 
+def _node_evidence_kind(evidence_key: str) -> str:
+    """Lane kinds the apps render directly — occupancy predictions from room
+    nodes and calibrated activity predictions from wearables get their own
+    lanes; everything else stays physical."""
+    if evidence_key.startswith("occupancy."):
+        return "occupancy"
+    if evidence_key.startswith("activity."):
+        return "activity"
+    if evidence_key.startswith("location."):
+        return "location"
+    return "physical"
+
+
 def record_node_evidence(db, user_id, rows):
     events = []
     for row in rows:
@@ -651,7 +664,7 @@ def record_node_evidence(db, user_id, rows):
                 continue
             events.append(Observation(
                 id=f"node:{row.id}", ts=stamp, device=row.device_id,
-                kind="physical", label=row.evidence_key,
+                kind=_node_evidence_kind(row.evidence_key), label=row.evidence_key,
                 detail=row.value[:2000], confidence=row.confidence, source_id=row.source_id,
             ))
         except (ValidationError, ValueError, OverflowError, OSError):
