@@ -283,7 +283,8 @@ async def ingest(request: Request, db=Depends(get_db)):
         raise HTTPException(422, "Invalid timeline observation batch") from None
     if any(event.ts > clock() + 2 * MINUTE for event in payload.observations):
         raise HTTPException(422, "Observation timestamp is in the future")
-    stored = record(db, user_id, payload.observations)
+    events = [event for event in payload.observations if event.kind not in _INGEST_SKIP_KINDS]
+    stored = record(db, user_id, events)
     db.commit()
     return {"stored": stored, "duplicates": len(payload.observations) - stored}
 
@@ -655,17 +656,77 @@ def _node_evidence_kind(evidence_key: str) -> str:
     return "physical"
 
 
+# Raw/high-rate schemas stay off the timeline — per-sighting BLE RSSI alone
+# out-rates the 5000-row request cap and pushes real events out of the day.
+# Their semantic projections still render via _node_prediction.
+_TIMELINE_SKIP_SCHEMAS = frozenset({
+    "ble.rssi.v1", "radio.ble.v1", "radio.wifi.v1", "net.link.v1",
+    "context.descriptors.v1", "context.state.v1", "observation.dropped.v1",
+    "zone.presence.v1", "zone.zone.v1", "activity.har.v1",
+})
+
+# Raw sensor streams posted via /observations are also too high-rate for a
+# per-day timeline — 49K IMU windows/day pushed real events past the cap.
+# Predictions land under activity/occupancy/location kinds instead.
+_INGEST_SKIP_KINDS = frozenset({"imu.window", "ble.rssi"})
+
+
+_ZONE_NAMES = {"L": "Left", "M": "Middle", "R": "Right", "NEAR": "near", "FAR": "far"}
+
+
+def _node_prediction(evidence_key: str, value: str):
+    """Task-model predictions (radar presence/zone, wearable activity) →
+    (kind, label, detail) the timelines render directly; None otherwise."""
+    if evidence_key not in ("zone.presence.v1", "zone.zone.v1", "activity.har.v1"):
+        return None
+    try:
+        pred = json.loads(value).get("value") or {}
+        label = str(pred["label"])
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None
+    meta = pred.get("meta") if isinstance(pred.get("meta"), dict) else {}
+    detail = {key: pred.get(key) for key in ("label", "confidence", "model", "scores", "subject")
+              if pred.get(key) is not None}
+    detail.update({key: meta[key] for key in meta if key != "reason"})
+    if evidence_key == "zone.presence.v1":
+        if label not in ("occupied", "empty"):
+            return None
+        return "occupancy", f"Room {label}", detail
+    if evidence_key == "zone.zone.v1":
+        if label.upper() in ("EMPTY", "UNKNOWN"):
+            return None
+        name = " ".join(_ZONE_NAMES.get(part, part) for part in label.split("_"))
+        return "location", f"Room zone · {name}", detail
+    if label == "unknown":
+        return None
+    return "activity", label.replace("_", " ").capitalize(), detail
+
+
 def record_node_evidence(db, user_id, rows):
+    from server.db import Device
+
+    names = dict(db.query(Device.device_uuid, Device.device_name).filter(
+        Device.userId == user_id,
+        Device.device_uuid.in_({row.device_id for row in rows})).all())
     events = []
     for row in rows:
         try:
             stamp = datetime.fromtimestamp(row.timestamp, timezone.utc)
             if stamp > clock() + 2 * MINUTE:
                 continue
+            projected = _node_prediction(row.evidence_key, row.value)
+            if projected:
+                kind, label, payload = projected
+                detail = json.dumps(payload, separators=(",", ":"))[:2000]
+            elif row.evidence_key in _TIMELINE_SKIP_SCHEMAS:
+                continue
+            else:
+                kind, label, detail = (
+                    _node_evidence_kind(row.evidence_key), row.evidence_key, row.value[:2000])
             events.append(Observation(
-                id=f"node:{row.id}", ts=stamp, device=row.device_id,
-                kind=_node_evidence_kind(row.evidence_key), label=row.evidence_key,
-                detail=row.value[:2000], confidence=row.confidence, source_id=row.source_id,
+                id=f"node:{row.id}", ts=stamp, device=names.get(row.device_id) or row.device_id,
+                kind=kind, label=label,
+                detail=detail, confidence=row.confidence, source_id=row.source_id,
             ))
         except (ValidationError, ValueError, OverflowError, OSError):
             continue
