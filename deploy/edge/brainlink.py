@@ -39,7 +39,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 logging.basicConfig(
     level=logging.INFO,
@@ -155,6 +155,23 @@ class ObsEmitter:
                 with self._lock:  # requeue — drop oldest beyond bound
                     self._queue = batch + self._queue[:1000]
 
+    async def claims(self) -> Dict[str, Any]:
+        """Fresh wearable claims from the brain — a phone claim means yield
+        the link. Empty on fetch failure (fail-open: keep the link)."""
+        if not self.key:
+            return {}
+        import urllib.request
+        try:
+            req = urllib.request.Request(
+                f"{self.api}/v1/wearables/claims",
+                headers={"X-Timeline-Key": self.key})
+            resp = await asyncio.to_thread(
+                urllib.request.urlopen, req, timeout=10)
+            return json.loads(resp.read()).get("claims") or {}
+        except Exception as exc:
+            log.debug("claims fetch failed: %s", exc)
+            return {}
+
 
 class ImuWindowBuffer:
     def __init__(self) -> None:
@@ -230,9 +247,10 @@ class WearableSession:
     are presence-only."""
 
     def __init__(self, addr: str, name: str, kind: str,
-                 emitter: ObsEmitter) -> None:
+                 emitter: ObsEmitter, claimed: Callable[[], bool]) -> None:
         self.addr, self.name, self.kind = addr, name, kind
         self._emit = emitter
+        self._claimed = claimed
         self._task: Optional[asyncio.Task] = None
         self.connected = False
         self._buf = ImuWindowBuffer()
@@ -309,6 +327,10 @@ class WearableSession:
     async def _run(self) -> None:
         backoff = 5.0
         while True:
+            if self._claimed():
+                # Phone wants the link — yield; it wins the next advert.
+                await asyncio.sleep(5)
+                continue
             try:
                 from bleak import BleakClient
                 # Direct-by-address: the observer's own discovery keeps the
@@ -324,6 +346,11 @@ class WearableSession:
                     if self.kind == "watch":
                         await self._subscribe(client)
                     while client.is_connected:
+                        if self._claimed():
+                            log.info("wearable %s: yielding link to phone claim",
+                                     self.name)
+                            await client.disconnect()
+                            break
                         await asyncio.sleep(2)
                     self.connected = False
                     self._presence(False)
@@ -499,6 +526,7 @@ class GattApp:
         # necklace, earbuds): room1-independent central hosting.
         self.wearables: Dict[str, WearableSession] = {}
         self._adv_emit: Dict[str, float] = {}  # addr → last advert-relay ts
+        self._claims: set = set()  # device keys with a fresh phone claim
         self._bus = None
         self._status_char = None
         self._adv_path = "/org/thoth/brainlink/adv"
@@ -774,6 +802,9 @@ class GattApp:
             return x.value if hasattr(x, "value") else x
 
         while True:
+            # Refresh phone claims first — a fresh claim means the phone
+            # owns the link; we yield while it lasts (~90s TTL).
+            self._claims = set(await self.emitter.claims())
             try:
                 reply = await self._bus.call(Message(
                     destination=BLUEZ, path="/",
@@ -806,8 +837,11 @@ class GattApp:
                             # Central link only for stream sources — a held
                             # link on a single-connection wearable would
                             # block the phone app from reaching it.
+                            key = addr.upper()
                             sess = WearableSession(
-                                addr, name or addr, kind, self.emitter)
+                                addr, name or addr, kind, self.emitter,
+                                claimed=lambda k=key: (
+                                    k in self._claims or "*" in self._claims))
                             self.wearables[addr] = sess
                             sess.start()
                             log.info("auto-enrolling %s as %s (%s)",

@@ -14,7 +14,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import Column, DateTime, String, text
 from sqlalchemy.orm import Session
 
 from server.remote_desktop import router as remote_desktop_router
@@ -201,6 +201,69 @@ def compute_link(user: User = Depends(local_owner)):
         # a room node appears here the instant it's on-air, before the
         # commissioning link forms.
         "seen": seen[:20],
+    }
+
+
+class WearableClaimRow(Base):
+    """Single-connection wearables (the watch) can be held by exactly one
+    central. The phone asserts a short-lived claim while it wants the link;
+    brainlink yields while any fresh phone claim exists and reclaims when it
+    expires — phone when present, brain when away."""
+    __tablename__ = "edge_wearable_claim"
+    device = Column(String(255), primary_key=True)  # BLE MAC, uppercased, or "*"
+    holder = Column(String(64), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class WearableClaimRequest(BaseModel):
+    device: str = Field(min_length=1, max_length=255)
+    holder: str = Field(default="phone", max_length=64)
+    ttl_s: int = Field(default=90, ge=0, le=300)
+
+
+_CLAIM_MAX_TTL = 300
+
+
+@app.post("/v1/wearables/claim")
+def wearable_claim(request: WearableClaimRequest, user: User = Depends(local_owner),
+                   db: Session = Depends(get_db)):
+    device = request.device.upper()
+    if request.ttl_s <= 0:
+        db.query(WearableClaimRow).filter(WearableClaimRow.device == device).delete()
+        db.commit()
+        return {"claimed": False}
+    row = db.get(WearableClaimRow, device) or WearableClaimRow(device=device)
+    row.holder = request.holder[:64]
+    row.expires_at = datetime.now(timezone.utc) + timedelta(seconds=min(request.ttl_s, _CLAIM_MAX_TTL))
+    db.merge(row)
+    db.commit()
+    return {"claimed": True, "until": row.expires_at.isoformat()}
+
+
+@app.get("/v1/wearables/claims")
+async def wearable_claims(request: Request, db: Session = Depends(get_db)):
+    """Active claims. The collector credential (brainlink) or the owner's
+    bearer token — same credential split as the timeline ingest."""
+    from server.auth import oauth2_scheme
+
+    supplied = request.headers.get("X-Timeline-Key")
+    if supplied is not None:
+        expected = os.getenv("THOTH_TIMELINE_INGEST_KEY", "")
+        if len(expected) < 32 or not hmac.compare_digest(supplied.encode(), expected.encode()):
+            raise HTTPException(401, "Invalid timeline collector credential")
+    else:
+        get_current_user(request, await oauth2_scheme(request), db)
+    now = datetime.now(timezone.utc)
+    stale = db.query(WearableClaimRow).filter(WearableClaimRow.expires_at <= now).all()
+    if stale:
+        for row in stale:
+            db.delete(row)
+        db.commit()
+    return {
+        "claims": {
+            row.device: {"holder": row.holder, "until": row.expires_at.isoformat()}
+            for row in db.query(WearableClaimRow).all()
+        }
     }
 
 
