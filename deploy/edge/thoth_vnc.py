@@ -12,7 +12,10 @@ import argparse
 import os
 import socket
 import struct
+import http.server
+import json
 import threading
+import zlib
 import time
 
 import gi
@@ -344,6 +347,117 @@ class SessionManager:
         return self.grabber.frame() if self.grabber else (None, 0, 0, 0)
 
 
+def _png(frame, w, h, scale=1):
+    """BGRx framebuffer -> PNG bytes. scale>1 subsamples for cheap previews."""
+    if scale > 1:
+        w2, h2 = w // scale, h // scale
+        rgb = bytearray()
+        for y in range(h2):
+            row = frame[y * scale * w * 4:(y * scale + 1) * w * 4]
+            rr = bytearray(w * 3)
+            rr[0::3], rr[1::3], rr[2::3] = row[2::4], row[1::4], row[0::4]
+            out = bytearray(w2 * 3)
+            out[0::3] = rr[0::3 * scale]
+            out[1::3] = rr[1::3 * scale]
+            out[2::3] = rr[2::3 * scale]
+            rgb += out
+        w, h = w2, h2
+    else:
+        rgb = bytearray(w * h * 3)
+        rgb[0::3], rgb[1::3], rgb[2::3] = frame[2::4], frame[1::4], frame[0::4]
+    def chunk(t, d):
+        return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+    stride = w * 3
+    raw = b''.join(b'\x00' + bytes(rgb[y * stride:(y + 1) * stride])
+                   for y in range(h))
+    return (b'\x89PNG\r\n\x1a\n' +
+            chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) +
+            chunk(b'IDAT', zlib.compress(bytes(raw), 4)) +
+            chunk(b'IEND', b''))
+
+
+class ControlHandler(http.server.BaseHTTPRequestHandler):
+    """Computer-use API: GET /frame.png (screenshot), POST /input (inject).
+    `mgr` is bound in serve()."""
+    mgr = None
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self):
+        try:
+            return json.loads(self.rfile.read(
+                int(self.headers.get('Content-Length', 0))))
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        path, _, qs = self.path.partition('?')
+        if path == '/frame.png':
+            frame, w, h, _ = self.mgr.frame()
+            if frame is None:
+                self.send_error(503, 'no frame yet')
+                return
+            scale = 1
+            for part in qs.split('&'):
+                if part.startswith('scale='):
+                    try:
+                        scale = max(1, min(4, int(part[6:])))
+                    except ValueError:
+                        pass
+            body = _png(frame, w, h, scale)
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/png')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if self.path.split('?')[0] != '/input':
+            self.send_error(404)
+            return
+        d = self._json()
+        op = d.get('op')
+        try:
+            if op == 'move':
+                self.mgr.input('pointer_move', d['x'], d['y'])
+            elif op == 'button':
+                self.mgr.input('pointer_button', int(d.get('button', 1)),
+                               bool(d.get('pressed', True)))
+            elif op == 'click':
+                b = int(d.get('button', 1))
+                self.mgr.input('pointer_move', d['x'], d['y'])
+                self.mgr.input('pointer_button', b, True)
+                time.sleep(0.04)
+                self.mgr.input('pointer_button', b, False)
+            elif op == 'scroll':
+                self.mgr.input('pointer_scroll', int(d.get('axis', 0)),
+                               int(d.get('steps', 1)))
+            elif op == 'key':
+                self.mgr.input('key', int(d['keysym']), bool(d.get('pressed', True)))
+            elif op == 'type':
+                for ch in str(d.get('text', ''))[:2000]:
+                    self.mgr.input('key', ord(ch), True)
+                    self.mgr.input('key', ord(ch), False)
+            else:
+                self.send_error(400, 'unknown op')
+                return
+        except Exception as e:
+            self.send_error(500, str(e))
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(b'{"ok": true}')
+
+
+def _serve_http(port):
+    http.server.ThreadingHTTPServer(('0.0.0.0', port), ControlHandler).serve_forever()
+
+
 class RfbClient(threading.Thread):
     def __init__(self, conn, addr, mgr, password):
         super().__init__(daemon=True)
@@ -511,6 +625,9 @@ class RfbClient(threading.Thread):
 
 def serve(port, password):
     mgr = SessionManager()
+    ControlHandler.mgr = mgr
+    threading.Thread(target=_serve_http, args=(port + 1,), daemon=True).start()
+    print(f'control api on :{port + 1} (/frame.png, /input)', flush=True)
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
