@@ -173,6 +173,8 @@ class CameraSensor(BaseSensor):
         finally:
             self.is_collecting = False
         
+        if not files_created and not errors:
+            errors.append("No camera output captured")
         return CollectionResult(
             success=len(errors) == 0,
             sensor_type=SensorType.CAMERA,
@@ -203,10 +205,11 @@ class CameraSensor(BaseSensor):
                 filename = f"{config.filename_prefix}_{label}_{timestamp}.{config.output_format}"
                 filepath = os.path.join(config.output_directory, filename)
                 
-                cv2.imwrite(filepath, frame)
-                files_created.append(filepath)
-                
-                logger.info(f"Captured image {i+1}/{config.total_captures}: {filename}")
+                if cv2.imwrite(filepath, frame):
+                    files_created.append(filepath)
+                    logger.info(f"Captured image {i+1}/{config.total_captures}: {filename}")
+                else:
+                    errors.append(f"Failed to write image {filename}")
             else:
                 errors.append(f"Failed to capture frame {i+1}")
             
@@ -233,23 +236,29 @@ class CameraSensor(BaseSensor):
         
         out = cv2.VideoWriter(filepath, fourcc, config.fps, (width, height))
         
-        start_time = datetime.now()
         frame_count = 0
-        
-        while (datetime.now() - start_time).total_seconds() < config.duration_seconds:
-            if self._stop_collection:
-                break
-            
-            ret, frame = self._camera.read()
-            if ret:
-                out.write(frame)
-                frame_count += 1
-            
-            await asyncio.sleep(1.0 / config.fps)
-        
-        out.release()
-        files_created.append(filepath)
-        
-        logger.info(f"Captured video: {filename} ({frame_count} frames)")
-        
+        try:
+            if not out.isOpened():
+                errors.append("Video writer failed to open")
+            else:
+                start_time = datetime.now()
+                while (datetime.now() - start_time).total_seconds() < config.duration_seconds:
+                    if self._stop_collection:
+                        break
+                    ret, frame = self._camera.read()
+                    if ret:
+                        out.write(frame)
+                        frame_count += 1
+                    await asyncio.sleep(1.0 / config.fps)
+        finally:
+            out.release()
+        if frame_count and os.path.isfile(filepath) and os.path.getsize(filepath) > 0:
+            files_created.append(filepath)
+            logger.info(f"Captured video: {filename} ({frame_count} frames)")
+        else:
+            if not errors:
+                errors.append("No video frames written")
+            if os.path.isfile(filepath):
+                os.remove(filepath)
+
         return files_created, errors

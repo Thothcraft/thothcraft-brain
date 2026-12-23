@@ -141,6 +141,8 @@ class RadarSensor(BaseSensor):
         finally:
             self.is_collecting = False
         
+        if not samples and not errors:
+            errors.append("No valid sensor samples captured")
         return CollectionResult(
             success=len(errors) == 0,
             sensor_type=SensorType.RADAR,
@@ -155,6 +157,7 @@ class RadarSensor(BaseSensor):
     
     def _parse_radar_line(self, line: str) -> Optional[Dict[str, Any]]:
         try:
-            return json.loads(line)
-        except:
+            data = json.loads(line)
+            return data if isinstance(data, dict) and data else None
+        except (TypeError, ValueError):
             return None

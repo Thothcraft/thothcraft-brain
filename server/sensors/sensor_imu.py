@@ -7,6 +7,7 @@ import os
 import asyncio
 import logging
 import json
+import math
 from datetime import datetime
 from typing import Dict, List, Any, Optional
 
@@ -164,6 +165,8 @@ class IMUSensor(BaseSensor):
         finally:
             self.is_collecting = False
         
+        if not samples and not errors:
+            errors.append("No valid sensor samples captured")
         return CollectionResult(
             success=len(errors) == 0,
             sensor_type=SensorType.IMU,
@@ -177,23 +180,30 @@ class IMUSensor(BaseSensor):
         )
     
     def _parse_imu_line(self, line: str) -> Optional[Dict[str, Any]]:
+        keys = ("acc_x", "acc_y", "acc_z", "gyro_x", "gyro_y", "gyro_z")
         try:
-            if "," in line:
-                parts = [float(x) for x in line.split(",") if x.strip()]
-                if len(parts) >= 6:
-                    return {
-                        "acc_x": parts[0], "acc_y": parts[1], "acc_z": parts[2],
-                        "gyro_x": parts[3], "gyro_y": parts[4], "gyro_z": parts[5],
-                    }
-            return json.loads(line)
-        except:
+            if line.lstrip().startswith("{"):
+                data = json.loads(line)
+                if not isinstance(data, dict):
+                    return None
+                values = [float(data[k]) for k in keys]
+            else:
+                parts = line.split(",")
+                if len(parts) < 6:
+                    return None
+                values = [float(x) for x in parts[:6]]
+                data = {}
+            if not all(math.isfinite(x) for x in values) or not any(values[:3]):
+                return None
+            return {**data, **dict(zip(keys, values))}
+        except (ValueError, TypeError, KeyError, OverflowError):
             return None
-    
+
     def _save_csv(self, filepath: str, samples: List[Dict]):
         with open(filepath, 'w') as f:
             f.write("timestamp,label,acc_x,acc_y,acc_z,gyro_x,gyro_y,gyro_z\n")
             for s in samples:
-                f.write(f"{s.get('timestamp','')},{s.get('label','')},{s.get('acc_x',0)},{s.get('acc_y',0)},{s.get('acc_z',0)},{s.get('gyro_x',0)},{s.get('gyro_y',0)},{s.get('gyro_z',0)}\n")
+                f.write(f"{s.get('timestamp','')},{s.get('label','')},{s['acc_x']},{s['acc_y']},{s['acc_z']},{s['gyro_x']},{s['gyro_y']},{s['gyro_z']}\n")
     
     def _save_json(self, filepath: str, samples: List[Dict]):
         with open(filepath, 'w') as f:

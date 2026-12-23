@@ -7,6 +7,7 @@ import os
 import asyncio
 import logging
 import json
+import math
 from datetime import datetime
 from typing import Dict, List, Any, Optional
 
@@ -183,6 +184,8 @@ class CSISensor(BaseSensor):
         finally:
             self.is_collecting = False
         
+        if not samples and not errors:
+            errors.append("No valid sensor samples captured")
         return CollectionResult(
             success=len(errors) == 0,
             sensor_type=SensorType.CSI,
@@ -203,32 +206,35 @@ class CSISensor(BaseSensor):
     def _parse_csi_line(self, line: str) -> Optional[Dict[str, Any]]:
         """Parse a CSI data line."""
         try:
-            # Handle different CSI formats
             if "CSI_DATA" in line:
-                # Format: CSI_DATA,rssi,csi_array
                 parts = line.split(",")
-                if len(parts) >= 3:
-                    rssi = int(parts[1])
-                    csi_raw = [int(x) for x in parts[2:] if x.strip()]
-                    return {"rssi": rssi, "csi": csi_raw}
+                data = {"rssi": int(parts[1]), "csi": [int(x) for x in parts[2:]]}
             else:
-                # Try JSON format
                 data = json.loads(line)
-                return data
-        except Exception:
+            if not isinstance(data, dict) or not isinstance(data.get("csi"), list):
+                return None
+            csi = data["csi"]
+            if not csi or not all(isinstance(x, (int, float)) and math.isfinite(x) for x in csi):
+                return None
+            rssi = float(data["rssi"])
+            if not math.isfinite(rssi):
+                return None
+            return {**data, "rssi": rssi}
+        except (ValueError, TypeError, KeyError, IndexError, OverflowError):
             return None
-    
+
     def _save_csv(self, filepath: str, samples: List[Dict]):
         """Save samples to CSV file."""
         with open(filepath, 'w') as f:
             if samples:
                 # Write header
-                f.write("timestamp,label,rssi," + ",".join([f"csi_{i}" for i in range(128)]) + "\n")
+                width = max(len(sample["csi"]) for sample in samples)
+                f.write("timestamp,label,rssi," + ",".join([f"csi_{i}" for i in range(width)]) + "\n")
                 
                 for sample in samples:
-                    csi = sample.get('csi', [0] * 128)
-                    csi_str = ",".join(str(x) for x in csi[:128])
-                    f.write(f"{sample.get('timestamp', '')},{sample.get('label', '')},{sample.get('rssi', 0)},{csi_str}\n")
+                    csi = sample['csi']
+                    csi_str = ",".join([str(x) for x in csi] + [''] * (width - len(csi)))
+                    f.write(f"{sample.get('timestamp', '')},{sample.get('label', '')},{sample['rssi']},{csi_str}\n")
     
     def _save_json(self, filepath: str, samples: List[Dict]):
         """Save samples to JSON file."""

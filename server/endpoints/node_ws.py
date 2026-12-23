@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import logging
 import os
 import re
@@ -264,6 +265,11 @@ _OCC_FALSE_LABELS = {"empty", "unoccupied", "vacant", "absent", "none",
                      "no_presence", "no_person"}
 
 
+from collections import OrderedDict
+
+_node_state_observed: OrderedDict = OrderedDict()
+
+
 def _apply_node_state(db: Session, user_id: int, value: Any,
                       ts: float) -> None:
     """A node estimator transition (``context.state.v1``) lands as a
@@ -277,13 +283,26 @@ def _apply_node_state(db: Session, user_id: int, value: Any,
         return
     try:
         from server.v1.context import StateIn, apply_state
+        from server.db import ContextState
+        key = str(value["key"])
+        entity_id = str(value.get("entity_id") or "")
+        cache_key = (user_id, key, entity_id)
+        state = db.query(ContextState).filter_by(
+            user_id=user_id, state_key=key, entity_id=entity_id).first()
+        if state is not None and ts < max(state.since, _node_state_observed.get(cache_key, state.since)):
+            return
+        confidence = value.get("confidence")
         apply_state(db, user_id, StateIn(
             key=str(value["key"]),
             value=value.get("value"),
             entity_id=str(value.get("entity_id") or ""),
-            confidence=float(value.get("confidence") or 0.8),
+            confidence=float(confidence) if confidence is not None else 0.8,
             since=ts,
             estimator=str(value.get("estimator") or "node")))
+        _node_state_observed[cache_key] = ts
+        _node_state_observed.move_to_end(cache_key)
+        if len(_node_state_observed) > 100_000:
+            _node_state_observed.popitem(last=False)
     except Exception:
         # Confirmed-state conflicts, bad payloads — never fail the batch.
         db.rollback()
@@ -305,7 +324,7 @@ def ingest_observation_batch(db: Session, user_id: int,
     Returns a small receipt: ``{stored, deduplicated, rejected}``.
     """
     from server.db import ContextEvidence
-    from server.v1.context import evidence_sample_ok
+    from server.v1.context import evidence_sample_ok, evidence_sample_release
     items = frame.get("items") if isinstance(frame, dict) else None
     if not isinstance(items, list):
         return {"stored": 0, "deduplicated": 0, "rejected": 0}
@@ -316,6 +335,7 @@ def ingest_observation_batch(db: Session, user_id: int,
     # the per-item savepoints below.
     state_items: list = []
     evidence_rows = []
+    reservations = []
     for raw in items[:_OBSERVATION_BATCH_MAX]:
         if not isinstance(raw, dict):
             rejected += 1
@@ -337,7 +357,11 @@ def ingest_observation_batch(db: Session, user_id: int,
         try:
             ts = float(raw.get("timestamp") or time())
         except (TypeError, ValueError):
-            ts = time()
+            rejected += 1
+            continue
+        if not math.isfinite(ts) or ts <= 0:
+            rejected += 1
+            continue
         # Estimator transitions are first-class states — applied for
         # every state obs (post-commit, below) regardless of the sampling
         # gate so a fast occupied→empty flip inside the 60 s evidence
@@ -347,8 +371,8 @@ def ingest_observation_batch(db: Session, user_id: int,
         # High-frequency schemas (BLE RSSI, radio sightings, motion) are
         # sampled to one row/min per device — ungated they filled
         # context_evidence with 750K rows / 515MB in two days.
-        if not evidence_sample_ok(user_id, schema, device_uuid, ts,
-                                  str(raw.get("subject") or "")):
+        sample_args = (user_id, schema, device_uuid, ts, str(raw.get("subject") or ""))
+        if not evidence_sample_ok(*sample_args):
             deduped += 1
             continue
         conf = raw.get("confidence")
@@ -384,19 +408,27 @@ def ingest_observation_batch(db: Session, user_id: int,
                 db.flush()
             stored += 1
             evidence_rows.append(row)
+            reservations.append(sample_args)
         except IntegrityError:
+            evidence_sample_release(*sample_args)
             deduped += 1
         except Exception:
             # Malformed-but-schema-valid row (oversized payload etc.) —
             # skip it instead of failing the whole batch on commit.
+            evidence_sample_release(*sample_args)
             rejected += 1
             logger.debug("[node-ws] observation row rejected: %r", raw,
                          exc_info=True)
-    if os.getenv("BRAIN_PROFILE") == "edge" and evidence_rows:
-        from server.v1.edge_timeline import record_node_evidence
-
-        record_node_evidence(db, user_id, evidence_rows)
-    db.commit()
+    try:
+        if os.getenv("BRAIN_PROFILE") == "edge" and evidence_rows:
+            from server.v1.edge_timeline import record_node_evidence
+            record_node_evidence(db, user_id, evidence_rows)
+        db.commit()
+    except Exception:
+        db.rollback()
+        for args in reservations:
+            evidence_sample_release(*args)
+        raise
     for value, ts in state_items:
         _apply_node_state(db, user_id, value, ts)
     if stored or deduped or rejected:
