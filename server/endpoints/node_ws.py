@@ -34,6 +34,7 @@ import asyncio
 import base64
 import json
 import math
+from collections import OrderedDict
 import logging
 import os
 import re
@@ -264,8 +265,6 @@ _OCC_TRUE_LABELS = {"occupied", "presence", "present", "person",
 _OCC_FALSE_LABELS = {"empty", "unoccupied", "vacant", "absent", "none",
                      "no_presence", "no_person"}
 
-
-from collections import OrderedDict
 
 _node_state_observed: OrderedDict = OrderedDict()
 

@@ -421,38 +421,40 @@ def apply_evidence_items(db: Session, user_id: int,
     the REST endpoint and context-form submissions."""
     out = []
     reservations = []
-    for raw in items:
-        ev = EvidenceIn(**raw)
-        ts = ev.timestamp or time.time()
-        if ev.external_id:
-            existing = db.query(ContextEvidence).filter(
-                ContextEvidence.user_id == user_id,
-                ContextEvidence.external_id == ev.external_id).first()
-            if existing is not None:
-                out.append(existing)  # idempotent retry — return original
-                continue
-        args = (user_id, ev.key, ev.device_id or "", ts)
-        if not evidence_sample_ok(*args):
-            continue
-        reservations.append(args)
-        row = ContextEvidence(
-            user_id=user_id,
-            external_id=ev.external_id or None,
-            evidence_key=ev.key,
-            value=json.dumps(ev.value),
-            timestamp=ts,
-            source_id=ev.source_id or None,
-            device_id=ev.device_id or None,
-            prediction_id=ev.prediction_id or None,
-            observation_id=ev.observation_id or None,
-            model_id=ev.model_id or None,
-            model_version=ev.model_version or None,
-            confidence=ev.confidence,
-            execution_class=ev.execution_class or None,
-            provenance=json.dumps(ev.provenance or {}))
-        db.add(row)
-        out.append(row)
+    validated = [EvidenceIn(**raw) for raw in items]
     try:
+        for ev in validated:
+            ts = ev.timestamp if ev.timestamp is not None else time.time()
+            if not math.isfinite(ts) or ts <= 0:
+                raise HTTPException(status_code=422, detail="invalid evidence timestamp")
+            if ev.external_id:
+                existing = db.query(ContextEvidence).filter(
+                    ContextEvidence.user_id == user_id,
+                    ContextEvidence.external_id == ev.external_id).first()
+                if existing is not None:
+                    out.append(existing)  # idempotent retry — return original
+                    continue
+            args = (user_id, ev.key, ev.device_id or "", ts)
+            if not evidence_sample_ok(*args):
+                continue
+            reservations.append(args)
+            row = ContextEvidence(
+                user_id=user_id,
+                external_id=ev.external_id or None,
+                evidence_key=ev.key,
+                value=json.dumps(ev.value),
+                timestamp=ts,
+                source_id=ev.source_id or None,
+                device_id=ev.device_id or None,
+                prediction_id=ev.prediction_id or None,
+                observation_id=ev.observation_id or None,
+                model_id=ev.model_id or None,
+                model_version=ev.model_version or None,
+                confidence=ev.confidence,
+                execution_class=ev.execution_class or None,
+                provenance=json.dumps(ev.provenance or {}))
+            db.add(row)
+            out.append(row)
         db.commit()
     except Exception:
         db.rollback()
