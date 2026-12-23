@@ -189,3 +189,61 @@ the existing cloud relay is HTTP request/response only and does not yet tunnel
 the new audio WebSocket or live SSE. Released mobile profiles pinned to cloud
 require additional secure relay work; test with a supported direct Edge debug
 profile in the meantime.
+
+## Consented live Ubuntu desktop (WebRTC)
+
+Run the host in the **logged-in graphical session**, not inside the Brain
+container or as root. GNOME/Wayland uses a RemoteDesktop + ScreenCast portal
+session, a PipeWire stream, and the portal's D-Bus input methods. Select one
+monitor and grant keyboard/mouse explicitly if desired. Other desktop
+environments need compatible XDG portals and are not assumed supported.
+
+```bash
+sudo apt install python3-venv python3-gi gir1.2-gstreamer-1.0 \
+  gir1.2-gst-plugins-base-1.0 gstreamer1.0-pipewire \
+  gstreamer1.0-plugins-base xdg-desktop-portal xdg-desktop-portal-gnome
+
+python3 -m venv --system-site-packages ~/.local/share/thothcraft/live-desktop-venv
+~/.local/share/thothcraft/live-desktop-venv/bin/pip install -r deploy/edge/live-desktop-requirements.txt
+# THOTH_EDGE_ACCESS_KEY: locally enrolled Brain key, do not type it into logs.
+read -rs -p 'Local Brain key: ' THOTH_EDGE_ACCESS_KEY; echo
+export THOTH_EDGE_ACCESS_KEY
+~/.local/share/thothcraft/live-desktop-venv/bin/python deploy/edge/live-desktop-host.py --control --agent
+unset THOTH_EDGE_ACCESS_KEY
+```
+
+The host defaults to the Edge compose loopback port 18000; set
+`THOTH_EDGE_URL` (or `THOTH_EDGE_PORT`) for an alternate deployment.
+Without `--control`, this is view-only. Without `--agent`, no screenshots are
+supplied to the agent. Ctrl+C, portal revocation, logout or lease expiry ends
+the sharing session. To start on graphical login, copy the Python host into
+`~/.local/share/thothcraft/live-desktop-host.py`, the provided user service
+into `~/.config/systemd/user/`, and create a mode-0600
+`~/.config/thothcraft/live-desktop.env` with the local key and
+`THOTH_DESKTOP_FLAGS=--control --agent` (omit either flag to disable that
+capability). Then run `systemctl --user daemon-reload` and
+`systemctl --user enable --now thothcraft-live-desktop.service`. The portal
+may ask again after restart; no lock-screen or permission bypass is attempted.
+
+From the signed-in Electron app, open Devices → Edge Brain → Live desktop →
+View desktop. Take control explicitly to send keys/pointer; Release control
+or Disconnect stops input. One viewer at a time; a viewer session suppresses
+agent input. The owner must still avoid simultaneous physical and injected
+input. Audio, multiple monitors, native macOS UI and automatic physical input
+arbitration are not part of this first implementation.
+
+Direct LAN WebRTC requires no TURN. For off-LAN access configure a reachable
+HTTPS Brain endpoint for the viewer, and set Brain
+`THOTH_WEBRTC_ICE_SERVERS` to a JSON array of standard ICE server objects
+(e.g. STUN and authenticated TURN). The Brain relays SDP only, not video; use
+trusted TURN infrastructure. This server runs one worker, as the signaling
+leases and latest optional JPEG are intentionally volatile.
+
+The agent can request fresh, opt-in JPEGs at
+`GET /v1/edge/remote-desktop/agent/snapshot` and send validated normalized
+mouse/key/scroll events to `POST /v1/edge/remote-desktop/agent/input` with the
+existing owner authorization. An accepted event is queued, not proof of
+execution; always verify the next snapshot. Runtime cognition gets only OCR
+text from a fresh frame, and only while the optional agent mode is enabled.
+The underlying command interface does not by itself enable a fully
+autonomous GUI planning loop; existing task runners can use it as a tool.

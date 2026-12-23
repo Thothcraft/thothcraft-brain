@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from server.remote_desktop import router as remote_desktop_router
 from server.thoth.gateway import router as thoth_router
 from server.thoth.runtime import serve
 from server.auth import create_access_token, get_current_user
@@ -130,6 +131,9 @@ def local_owner(user: User = Depends(get_current_user)) -> User:
     if not _local_owner(user):
         raise HTTPException(404, "Local capture is unavailable for this account")
     return user
+
+
+app.include_router(remote_desktop_router, dependencies=[Depends(local_owner)])
 
 
 @app.get("/v1/edge/account")
