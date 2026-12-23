@@ -1,0 +1,15 @@
+[Unit]
+Description=Thoth CRD pipewire endpoint (serves crd_audio/pipewire that gnome-shell's PIPEWIRE_REMOTE expects)
+Documentation=man:pipewire(1)
+After=pipewire.service
+
+[Service]
+Type=simple
+# -P turns off daemonizing (core.daemon=true in the conf) so systemd tracks it.
+ExecStartPre=/usr/bin/mkdir -p /run/user/1000/crd_audio
+ExecStart=/usr/bin/pipewire -c %h/.config/thothcraft/crd-pipewire.conf -P core.daemon=false
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
