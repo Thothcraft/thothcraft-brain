@@ -8,6 +8,10 @@ import httpx
 
 def endpoint(reason=False):
     value = os.getenv("THOTH_REASON_URL" if reason else "THOTH_CHAT_URL") or os.getenv("THOTH_LOCAL_LLM_URL", "")
+    return local_endpoint(value)
+
+
+def local_endpoint(value):
     url = urlsplit(value)
     host = url.hostname or ""
     try:

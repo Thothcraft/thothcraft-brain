@@ -30,6 +30,12 @@ ASK_RULE = ("If you need something only the owner can provide (a credential, a l
             "'ASK: <question>'. Do not guess credentials and do not open dialogs.")
 
 TEMPLATES = {
+    "desktop.task": {
+        "title": "Operate Ubuntu desktop", "summary": "Watch the local screen and use pointer/keyboard for an approved GUI task.",
+        "params": {"goal": "Specific desktop task"},
+        "steps": [{"id": "permission", "kind": "approve", "title": "Approve desktop automation",
+                   "summary": "Allow Thoth to use keyboard and mouse on the active Ubuntu desktop for: {goal}?"},
+                  {"id": "operate", "kind": "desktop", "title": "Operate desktop", "needs": ["permission"], "goal": "{goal}"}]},
     "agent.task": {
         "title": "Agent task", "summary": "Free-form task for the local agent, verified by its outputs.",
         "params": {"prompt": "What to do", "expect": "Optional file that must exist afterwards"},
@@ -503,6 +509,11 @@ class Engine:
     # ---- step executors ----------------------------------------------------
     async def _run(self, task, step):
         spec, kind = step["spec"], step["kind"]
+        if kind == "desktop":
+            from . import desktop
+            async with self.agent_lock:
+                return await desktop.run(self.rt.owner, spec["goal"], lambda value:
+                    self._set_step(task["id"], step["id"], progress=value))
         host = Host(task["id"])
         if kind == "agent":
             return await self._agent(task, step, host)
@@ -691,7 +702,7 @@ def plan(text):
     result = structured(
         "Choose the single best task template for the owner's request and fill its params. "
         f"Use absolute paths under {HOME} (Desktop is {HOME}/Desktop). Prefer 'mark.upload' when the owner "
-        "wants marking AND an upload, 'agent.task' when nothing else fits. Title: short imperative.",
+        "wants marking AND an upload, 'desktop.task' for explicitly requested GUI mouse/keyboard operation, 'agent.task' when nothing else fits. Title: short imperative.",
         {"request": text, "templates": catalog}, PLAN_SCHEMA, fast=True)
     if result.get("template") not in TEMPLATES or not isinstance(result.get("params"), dict):
         raise HTTPException(422, "Could not plan that request")

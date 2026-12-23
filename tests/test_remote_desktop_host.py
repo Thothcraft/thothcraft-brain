@@ -128,6 +128,20 @@ def test_host_viewer_real_webrtc_loopback(monkeypatch):
                 video = await asyncio.wait_for(track.recv(), 5)
                 assert (video.width, video.height) == (320, 240)
                 channel.send('{"kind":"button","code":272,"down":true}')
+                await asyncio.sleep(.5)
+                assert not commands, "view-only channel cannot inject input"
+                allowed = await client.post(prefix+"/agent/input", json={"kind":"move","x":.5,"y":.5})
+                assert allowed.status_code == 202
+                for _ in range(100):
+                    if commands:
+                        break
+                    await asyncio.sleep(.05)
+                assert commands[-1]["kind"] == "move"
+                control_route = prefix+"/viewer/"+sid+"/control"
+                assert (await client.post(control_route, json={"enabled": True})).json()["controlling"]
+                await asyncio.sleep(.6)
+                commands.clear()
+                channel.send('{"kind":"button","code":272,"down":true}')
                 for _ in range(100):
                     if commands:
                         break
@@ -135,12 +149,14 @@ def test_host_viewer_real_webrtc_loopback(monkeypatch):
                 assert commands[-1] == {"kind":"button","code":272,"down":True}
                 denied = await client.post(prefix+"/agent/input", json={"kind":"move","x":.5,"y":.5})
                 assert denied.status_code == 409
-                await client.delete(prefix+"/viewer/"+sid)
+                assert not (await client.post(control_route, json={"enabled": False})).json()["controlling"]
                 for _ in range(100):
                     if len(commands) > 1:
                         break
                     await asyncio.sleep(.05)
                 assert commands[-1] == {"kind":"button","code":272,"down":False}
+                assert (await client.post(prefix+"/agent/input", json={"kind":"move","x":.1,"y":.1})).status_code == 202
+                await client.delete(prefix+"/viewer/"+sid)
         finally:
             await viewer.close()
             worker.cancel()

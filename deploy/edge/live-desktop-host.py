@@ -207,6 +207,8 @@ async def serve(args):
     pc = None
     active = None
     channel_session = None
+    control_epoch = None
+    controlling = False
     host_secret = None
     held = set()
     input_lock = asyncio.Lock()
@@ -237,8 +239,8 @@ async def serve(args):
 
     async def consume():
         while True:
-            sid, command = await input_queue.get()
-            if sid is not None and sid == active and sid == channel_session:
+            sid, epoch, command = await input_queue.get()
+            if controlling and epoch == control_epoch and sid is not None and sid == active and sid == channel_session:
                 try:
                     await perform(command)
                 except (ValueError, TypeError):
@@ -296,10 +298,17 @@ async def serve(args):
                 state = (await request("GET", "/host")).json()
                 session = state["session"]
                 sid = session["id"] if session else None
+                next_control = bool(session and session["controlling"])
+                next_epoch = session["control_epoch"] if session else None
+                if controlling or next_control or (sid == active and control_epoch != next_epoch):
+                    if sid != active or control_epoch != next_epoch or controlling != next_control:
+                        controlling = False
+                        await release()
+                control_epoch = next_epoch
+                controlling = next_control
                 if sid != active:
                     active = None
                     channel_session = None
-                    await release()
                     if pc:
                         await pc.close()
                         pc = None
@@ -317,12 +326,12 @@ async def serve(args):
 
                             @channel.on("message")
                             def message(data):
-                                if not args.control or bound_sid != active or not isinstance(data, str) or len(data) > 2048:
+                                if not args.control or not controlling or bound_sid != active or not isinstance(data, str) or len(data) > 2048:
                                     return
                                 try:
                                     command = json.loads(data)
                                     checked_input(command)
-                                    input_queue.put_nowait((bound_sid, command))
+                                    input_queue.put_nowait((bound_sid, control_epoch, command))
                                 except asyncio.QueueFull:
                                     channel.close()
                                 except (ValueError, TypeError):
@@ -333,14 +342,15 @@ async def serve(args):
                                 nonlocal channel_session
                                 if channel_session == bound_sid:
                                     channel_session = None
-                                    asyncio.create_task(release())
+                                    if controlling:
+                                        asyncio.create_task(release())
                         offer = session["offer"]
                         await pc.setRemoteDescription(RTCSessionDescription(**offer))
                         pc.addTrack(Track())
                         await pc.setLocalDescription(await pc.createAnswer())
                         answer = pc.localDescription
                         await request("POST", "/host/answer", json={"session_id": sid, "sdp": answer.sdp, "type": answer.type})
-                if args.agent and not session:
+                if args.agent and not controlling:
                     for command in state["commands"]:
                         try:
                             await perform(command)
@@ -379,5 +389,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default=os.getenv("THOTH_EDGE_URL", f"http://127.0.0.1:{os.getenv('THOTH_EDGE_PORT', '18000')}"))
     parser.add_argument("--control", action="store_true", help="Ask Ubuntu for remote mouse/keyboard permission")
-    parser.add_argument("--agent", action="store_true", help="Enable volatile 1 FPS snapshots and idle agent input")
+    parser.add_argument("--agent", action="store_true", help="Enable volatile 1 FPS snapshots and agent input until a viewer takes control")
     asyncio.run(serve(parser.parse_args()))
