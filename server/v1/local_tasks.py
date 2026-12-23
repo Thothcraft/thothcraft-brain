@@ -249,6 +249,30 @@ def _device_context(user_id: int) -> str:
         "needs the user (a login, a choice only they can make), ask via "
         "`osascript -e 'display dialog ...'` over SSH to their desktop and "
         "block on the answer — do not end the task to ask.")
+    lines.append(
+        "GUI control — this desktop is driveable over HTTP when a task needs "
+        "a real app/UI (open a window, click through a dialog, drive a site "
+        "in the visible browser):\n"
+        "- `curl -s http://127.0.0.1:5901/frame.png -o /tmp/shot.png` — live "
+        "screenshot (add ?scale=2 for a cheap 960px preview); read the PNG "
+        "to see what is on screen.\n"
+        "- `curl -s -X POST http://127.0.0.1:5901/input -H 'Content-Type: "
+        "application/json' -d '{...}'` — inject input; ops: "
+        "{op:move,x,y} {op:click,x,y,button} {op:button,button,pressed} "
+        "{op:scroll,axis,steps} {op:key,keysym,pressed} {op:type,text}. "
+        "X11 keysyms; printable ASCII == codepoint. Loop: screenshot -> "
+        "decide next input -> repeat until the UI is where it should be. "
+        "The user can WATCH this screen live from their menubar app — keep "
+        "GUI drives purposeful and brief.")
+    lines.append(
+        "Thothcraft-app devices are controllable where they publish a "
+        "bridge: the Mac app's automation bridge is reachable over SSH — "
+        "`ssh mac 'cd ~/Desktop/thothcraft/thothcraft-apps/desktop/macos && "
+        "OMI_AUTOMATION_PORT=47777 ./scripts/omi-ctl <cmd>'` — state, "
+        "navigate <screen>, action <name> k=v (post_key for real key "
+        "events), actions to list what is exposed. The phone app exposes "
+        "no remote UI bridge yet — reach it only through its published "
+        "file endpoints.")
     return "\n\n".join(lines)
 
 
