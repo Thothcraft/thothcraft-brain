@@ -102,6 +102,14 @@ class MutterSession:
             except Exception:
                 pass
 
+    def ping(self):
+        call('org.gnome.Mutter.RemoteDesktop', self.rd_path,
+             'org.freedesktop.DBus.Properties', 'Get',
+             GLib.Variant(
+                 '(ss)', ('org.gnome.Mutter.RemoteDesktop.Session',
+                          'SessionId')),
+             '(v)')
+
     # -- input --
     def pointer_move(self, x, y):
         call('org.gnome.Mutter.RemoteDesktop', self.rd_path,
@@ -164,6 +172,9 @@ class FrameGrabber:
     def frame(self):
         with self._lock:
             return self._frame, self.width, self.height, self._seq
+
+    def stop(self):
+        self.pipe.set_state(Gst.State.NULL)
 
 
 # ------------------------------------------------------------------- RFB ----
@@ -284,11 +295,60 @@ assert _des_ecb(bytes.fromhex('0123456789abcdef'),
                 b'Now is t') == bytes.fromhex('3fa40e8a984d4815'), 'DES impl broken'
 
 
+class SessionManager:
+    """Owns the mutter session + grabber and recreates them when mutter drops
+    the session (display blank/reconfigure) instead of killing VNC clients."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.session = None
+        self.grabber = None
+        self._ensure()
+
+    def _ensure(self):
+        if self.session is not None:
+            return
+        s = MutterSession()
+        node = s.wait_node()
+        if self.grabber:
+            self.grabber.stop()
+        self.grabber = FrameGrabber(node)
+        self.session = s
+        print(f'pipewire node {node}', flush=True)
+
+    def _drop(self, sess):
+        with self._lock:
+            if self.session is sess:
+                self.session = None
+        try:
+            sess.stop()
+        except Exception:
+            pass
+
+    def input(self, name, *args):
+        """Run a session method; resurrect a dropped session and retry once."""
+        for attempt in (0, 1):
+            with self._lock:
+                self._ensure()
+                sess = self.session
+            try:
+                return getattr(sess, name)(*args)
+            except Exception as e:
+                dead = 'does not exist' in str(e) or 'UnknownMethod' in str(e)
+                if not dead or attempt:
+                    raise
+                self._drop(sess)
+                print(f'mutter session dropped ({e}); recreating', flush=True)
+
+    def frame(self):
+        return self.grabber.frame() if self.grabber else (None, 0, 0, 0)
+
+
 class RfbClient(threading.Thread):
-    def __init__(self, conn, addr, grabber, session, password):
+    def __init__(self, conn, addr, mgr, password):
         super().__init__(daemon=True)
         self.conn, self.addr = conn, addr
-        self.grabber, self.session = grabber, session
+        self.mgr = mgr
         self.password = password
         self.last_frame = None
         self.w = self.h = 0
@@ -343,11 +403,12 @@ class RfbClient(threading.Thread):
             return
         self._send(struct.pack('>I', 0))  # SecurityResult ok
         self._read(1)  # ClientInit shared flag
+        self.mgr.input('ping')   # resurrect a dropped mutter session
 
         # wait for first frame to learn resolution
         t0 = time.time()
         while time.time() - t0 < 8:
-            frame, w, h, _ = self.grabber.frame()
+            frame, w, h, _ = self.mgr.frame()
             if frame:
                 break
             time.sleep(0.05)
@@ -379,7 +440,7 @@ class RfbClient(threading.Thread):
                 self._send_update(x, y, w, h, incremental=bool(inc))
             elif mtype == 4:  # KeyEvent
                 down, key = struct.unpack('>BxxI', self._read(7))
-                self.session.key(key, bool(down))
+                self.mgr.input('key', key, bool(down))
             elif mtype == 5:  # PointerEvent
                 mask, x, y = struct.unpack('>BHH', self._read(5))
                 self._pointer(mask, x, y)
@@ -391,25 +452,25 @@ class RfbClient(threading.Thread):
                 return
 
     def _pointer(self, mask, x, y):
-        self.session.pointer_move(x, y)
+        self.mgr.input('pointer_move', x, y)
         # buttons 1-3 (left/middle/right) on mask bits 0-2
         for bit, button in ((0, 1), (1, 2), (2, 3)):
             cur, prev = mask & (1 << bit), self.last_buttons & (1 << bit)
             if cur != prev:
-                self.session.pointer_button(button, bool(cur))
+                self.mgr.input('pointer_button', button, bool(cur))
         # wheel: bits 3-6 fire-and-release
         if mask & 0x08 and not self.last_buttons & 0x08:
-            self.session.pointer_scroll(0, -1)
+            self.mgr.input('pointer_scroll', 0, -1)
         if mask & 0x10 and not self.last_buttons & 0x10:
-            self.session.pointer_scroll(0, 1)
+            self.mgr.input('pointer_scroll', 0, 1)
         if mask & 0x20 and not self.last_buttons & 0x20:
-            self.session.pointer_scroll(1, -1)
+            self.mgr.input('pointer_scroll', 1, -1)
         if mask & 0x40 and not self.last_buttons & 0x40:
-            self.session.pointer_scroll(1, 1)
+            self.mgr.input('pointer_scroll', 1, 1)
         self.last_buttons = mask
 
     def _send_update(self, x, y, w, h, incremental):
-        frame, fw, fh, _ = self.grabber.frame()
+        frame, fw, fh, _ = self.mgr.frame()
         if frame is None or fw != self.w or fh != self.h:
             return
         w = min(w, fw)
@@ -449,10 +510,7 @@ class RfbClient(threading.Thread):
 
 
 def serve(port, password):
-    session = MutterSession()
-    node = session.wait_node()
-    print(f'pipewire node {node}', flush=True)
-    grabber = FrameGrabber(node)
+    mgr = SessionManager()
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -463,9 +521,10 @@ def serve(port, password):
         while True:
             conn, addr = srv.accept()
             print(f'client {addr} connected', flush=True)
-            RfbClient(conn, addr, grabber, session, password).start()
+            RfbClient(conn, addr, mgr, password).start()
     finally:
-        session.stop()
+        if mgr.session:
+            mgr.session.stop()
 
 
 def main():
