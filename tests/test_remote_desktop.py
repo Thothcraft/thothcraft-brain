@@ -16,8 +16,14 @@ def test_session_is_owner_scoped_and_expires():
         b.poll(2, secret)
     with pytest.raises(HTTPException):
         b.connect(1, offer)
+    b.agent_input(1, Input(kind="move", x=.5, y=.5))
+    assert b.poll(1, secret)["commands"]
+    b.control_viewer(1, sid, True)
     with pytest.raises(HTTPException):
         b.agent_input(1, Input(kind="move", x=.5, y=.5))
+    b.control_viewer(1, sid, False)
+    b.agent_input(1, Input(kind="move", x=.5, y=.5))
+    assert b.poll(1, secret)["commands"]
     b.answer(1, secret, Answer(type="answer", sdp="v=0", session_id=sid))
     assert b.read(1, sid)["answer"]["type"] == "answer"
     with pytest.raises(HTTPException):
@@ -43,7 +49,9 @@ def test_host_opt_in_and_viewer_lease():
         b.frame(1, secret, b"JPEG")
     with pytest.raises(HTTPException):
         b.agent_input(1, Input(kind="key", code=30, down=True))
-    b.connect(1, Description(type="offer", sdp="v=0"))
+    sid = b.connect(1, Description(type="offer", sdp="v=0"))["id"]
+    with pytest.raises(HTTPException):
+        b.control_viewer(1, sid, True)
     now[0] = 20
     b.poll(1, secret)
     now[0] = 26

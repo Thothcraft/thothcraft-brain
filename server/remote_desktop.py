@@ -46,6 +46,11 @@ class HostConfig(BaseModel):
     agent: bool = False
 
 
+class Control(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
 class Answer(Description):
     session_id: str = Field(min_length=16, max_length=128)
 
@@ -56,6 +61,8 @@ class Viewer:
     offer: dict
     expires: float
     answer: dict | None = None
+    controlling: bool = False
+    control_epoch: int = 0
 
 
 @dataclass
@@ -68,6 +75,7 @@ class Host:
     frame: bytes | None = None
     frame_time: float = 0
     commands: list[dict] = field(default_factory=list)
+    authority: int = 0
 
 
 class Broker:
@@ -82,6 +90,8 @@ class Broker:
             self.hosts.pop(owner, None)
             return None
         if host.viewer and host.viewer.expires <= self.clock():
+            if host.viewer.controlling:
+                host.authority += 1
             host.viewer = None
         return host
 
@@ -127,7 +137,6 @@ class Broker:
             if host.viewer:
                 raise HTTPException(409, "Another viewer is connected")
             sid = secrets.token_urlsafe(24)
-            host.commands.clear()
             host.viewer = Viewer(sid, offer.model_dump(), self.clock() + LEASE)
             return {"id": sid, "control": host.control}
 
@@ -136,8 +145,9 @@ class Broker:
             host = self.verified(owner, secret)
             viewer = host.viewer
             commands, host.commands = host.commands, []
-            return {"session": {"id": viewer.id, "offer": viewer.offer} if viewer else None,
-                    "commands": [] if viewer else commands}
+            return {"session": {"id": viewer.id, "offer": viewer.offer,
+                                 "controlling": viewer.controlling, "control_epoch": viewer.control_epoch} if viewer else None,
+                    "commands": [] if viewer and viewer.controlling else commands}
 
     def answer(self, owner: int, secret: str, answer: Answer):
         if answer.type != "answer":
@@ -152,10 +162,26 @@ class Broker:
         with self.lock:
             return {"answer": self.viewer(owner, sid).answer}
 
+    def control_viewer(self, owner: int, sid: str, enabled: bool):
+        with self.lock:
+            viewer = self.viewer(owner, sid)
+            host = self.require(owner)
+            if enabled and not host.control:
+                raise HTTPException(403, "Host has not granted input control")
+            if viewer.controlling != enabled:
+                viewer.controlling = enabled
+                viewer.control_epoch += 1
+                host.authority += 1
+                host.commands.clear()
+            return {"controlling": viewer.controlling}
+
     def disconnect(self, owner: int, sid: str):
         with self.lock:
-            self.viewer(owner, sid)
-            self.require(owner).viewer = None
+            viewer = self.viewer(owner, sid)
+            host = self.require(owner)
+            if viewer.controlling:
+                host.authority += 1
+            host.viewer = None
 
     def unregister(self, owner: int, secret: str):
         with self.lock:
@@ -176,14 +202,32 @@ class Broker:
                 raise HTTPException(409, "No fresh agent screen observation")
             return host.frame
 
-    def agent_input(self, owner: int, command: Input):
+    def agent_observation(self, owner: int):
         with self.lock:
             host = self.require(owner)
-            if not host.agent or not host.control or host.viewer:
+            if not host.control or (host.viewer and host.viewer.controlling):
                 raise HTTPException(409, "Agent input disabled or human viewer has control")
-            if len(host.commands) >= 64:
+            return self.snapshot(owner), host.frame_time, (host.secret, host.authority)
+
+    def agent_batch(self, owner: int, commands: list[Input], authority=None):
+        with self.lock:
+            host = self.require(owner)
+            if not host.agent or not host.control or (host.viewer and host.viewer.controlling):
+                raise HTTPException(409, "Agent input disabled or human viewer has control")
+            if authority is not None and authority != (host.secret, host.authority):
+                raise HTTPException(409, "Input authority changed; restart from a fresh observation")
+            if len(host.commands) + len(commands) > 64:
                 raise HTTPException(429, "Input queue full")
-            host.commands.append(command.model_dump())
+            host.commands.extend(command.model_dump() for command in commands)
+
+    def clear_agent(self, owner: int, authority):
+        with self.lock:
+            host = self.host(owner)
+            if host and authority == (host.secret, host.authority):
+                host.commands.clear()
+
+    def agent_input(self, owner: int, command: Input):
+        self.agent_batch(owner, [command])
 
 
 broker = Broker()
@@ -230,6 +274,11 @@ def viewer_connect(offer: Description, user=Depends(get_current_user)):
 @router.get("/viewer/{sid}")
 def viewer_read(sid: str, user=Depends(get_current_user)):
     return broker.read(user.userId, sid)
+
+
+@router.post("/viewer/{sid}/control")
+def viewer_control(sid: str, control: Control, user=Depends(get_current_user)):
+    return broker.control_viewer(user.userId, sid, control.enabled)
 
 
 @router.delete("/viewer/{sid}", status_code=204)

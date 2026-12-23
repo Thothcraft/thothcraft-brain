@@ -227,8 +227,8 @@ may ask again after restart; no lock-screen or permission bypass is attempted.
 
 From the signed-in Electron app, open Devices → Edge Brain → Live desktop →
 View desktop. Take control explicitly to send keys/pointer; Release control
-or Disconnect stops input. One viewer at a time; a viewer session suppresses
-agent input. The owner must still avoid simultaneous physical and injected
+or Disconnect stops input. One viewer at a time. View-only streaming allows the agent to continue;
+Take control pauses agent input until Release control or Disconnect. The owner must still avoid simultaneous physical and injected
 input. Audio, multiple monitors, native macOS UI and automatic physical input
 arbitration are not part of this first implementation.
 
@@ -245,5 +245,11 @@ mouse/key/scroll events to `POST /v1/edge/remote-desktop/agent/input` with the
 existing owner authorization. An accepted event is queued, not proof of
 execution; always verify the next snapshot. Runtime cognition gets only OCR
 text from a fresh frame, and only while the optional agent mode is enabled.
-The underlying command interface does not by itself enable a fully
-autonomous GUI planning loop; existing task runners can use it as a tool.
+For owner-approved closed-loop GUI tasks, configure `THOTH_VISION_URL` and
+`THOTH_VISION_MODEL` with an image-capable, local OpenAI-compatible endpoint
+(GPT-OSS is a text model). The `desktop.task` template requests approval for
+one specific goal, then observes, acts, and observes again; it stops on human
+control takeover, lost frames, uncertainty or after 30 actions / five minutes.
+It does not send screenshots to a hosted provider. Text entry assumes a US
+keyboard layout. Task completion is model-observed and should be reviewed by
+the owner; arbitrary background mouse/keyboard actions are not enabled.
