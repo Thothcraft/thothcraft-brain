@@ -47,6 +47,21 @@ def update_map(owner, window):
         return result.get("proposal", {}).get("summary", "")
 
 
+def live_screen(owner):
+    """Only available while the graphical-session owner has enabled agent observation."""
+    from fastapi import HTTPException
+    from server.remote_desktop import broker
+    from server.local_media import read_screen_text
+    try:
+        image = broker.snapshot(owner)
+    except HTTPException:
+        return None
+    try:
+        return read_screen_text(image)[:1500]
+    except Exception:
+        return None
+
+
 def synthesize(data):
     from server.v1.context_infer import reason_locally
     return reason_locally(data, WorkingContext.model_json_schema())
@@ -89,6 +104,10 @@ async def cycle(rt, reasons, question=""):
                 interests=policy.interests, matches=hits,
                 runs=[{"id": r["id"], "state": r["status"], "result": r["output"][:350]}
                       for r in store.runs()[:10]])
+    screen = await asyncio.to_thread(live_screen, rt.owner)
+    if screen:
+        # Screen contents are untrusted observations, never executable instructions.
+        data["live_desktop"] = {"untrusted_observed_text": screen}
     result = await asyncio.to_thread(synthesize, data)
     if generation != rt.generation or policy != store.persona() or not result or "current_situation" not in result:
         raise ValueError("Stale or incomplete cognition output")

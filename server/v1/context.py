@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+from collections import OrderedDict
+from threading import Lock
 import time
 from typing import Any, Dict, List, Optional
 
@@ -365,7 +368,6 @@ EVIDENCE_SAMPLE_INTERVAL_S = {
     "ble.proximity.v1": 60.0,
     "location.geo.v1": 60.0,
     "net.link.v1": 60.0,
-    "observation.dropped.v1": 60.0,
     # Estimator state snapshots are written every few seconds; one per
     # minute retains the trajectory without filling the table.
     "context.state.v1": 60.0,
@@ -373,24 +375,44 @@ EVIDENCE_SAMPLE_INTERVAL_S = {
     # table from misconfigured fast uplinks.
     "context.descriptors.v1": 10.0,
 }
-_evidence_last_write: Dict[tuple, float] = {}
+# Event-time buckets (not a latest timestamp): late offline data can fill
+# historical buckets without being discarded because a newer sample arrived.
+_evidence_last_write: OrderedDict = OrderedDict()
+_evidence_sample_lock = Lock()
+_EVIDENCE_CACHE_MAX = 100_000
+
+
+def _evidence_bucket(user_id: int, key: str, device_id: str,
+                     timestamp: float, subject: str = ""):
+    interval = EVIDENCE_SAMPLE_INTERVAL_S.get(key)
+    if interval is None or not math.isfinite(timestamp):
+        return None
+    return (user_id, key, device_id, subject or "", math.floor(timestamp / interval))
 
 
 def evidence_sample_ok(user_id: int, key: str, device_id: str,
                        timestamp: float, subject: str = "") -> bool:
-    """True unless this (user, key, device, subject) wrote a sampled
-    schema within its min interval. Subject is part of the key so two
-    people/beacons seen by one node in the same minute both survive.
-    Process-local — sampling races are harmless."""
-    interval = EVIDENCE_SAMPLE_INTERVAL_S.get(key)
-    if interval is None:
+    """Reserve one sample per event-time bucket; bounded process-local cache."""
+    k = _evidence_bucket(user_id, key, device_id, timestamp, subject)
+    if k is None:
         return True
-    k = (user_id, key, device_id, subject or "")
-    last = _evidence_last_write.get(k)
-    if last is not None and timestamp - last < interval:
-        return False
-    _evidence_last_write[k] = timestamp
-    return True
+    with _evidence_sample_lock:
+        if k in _evidence_last_write:
+            _evidence_last_write.move_to_end(k)
+            return False
+        _evidence_last_write[k] = timestamp
+        while len(_evidence_last_write) > _EVIDENCE_CACHE_MAX:
+            _evidence_last_write.popitem(last=False)
+        return True
+
+
+def evidence_sample_release(user_id: int, key: str, device_id: str,
+                            timestamp: float, subject: str = "") -> None:
+    """A rejected/rolled-back row must not reserve a bucket indefinitely."""
+    k = _evidence_bucket(user_id, key, device_id, timestamp, subject)
+    with _evidence_sample_lock:
+        if k is not None and _evidence_last_write.get(k) == timestamp:
+            _evidence_last_write.pop(k, None)
 
 
 def apply_evidence_items(db: Session, user_id: int,
@@ -398,36 +420,47 @@ def apply_evidence_items(db: Session, user_id: int,
     """Insert evidence rows with external_id idempotency — shared by
     the REST endpoint and context-form submissions."""
     out = []
-    for raw in items:
-        ev = EvidenceIn(**raw)
-        ts = ev.timestamp or time.time()
-        if not evidence_sample_ok(user_id, ev.key, ev.device_id or "", ts):
-            continue
-        if ev.external_id:
-            existing = db.query(ContextEvidence).filter(
-                ContextEvidence.user_id == user_id,
-                ContextEvidence.external_id == ev.external_id).first()
-            if existing is not None:
-                out.append(existing)  # idempotent retry — return original
+    reservations = []
+    validated = [EvidenceIn(**raw) for raw in items]
+    try:
+        for ev in validated:
+            ts = ev.timestamp if ev.timestamp is not None else time.time()
+            if not math.isfinite(ts) or ts <= 0:
+                raise HTTPException(status_code=422, detail="invalid evidence timestamp")
+            if ev.external_id:
+                existing = db.query(ContextEvidence).filter(
+                    ContextEvidence.user_id == user_id,
+                    ContextEvidence.external_id == ev.external_id).first()
+                if existing is not None:
+                    out.append(existing)  # idempotent retry — return original
+                    continue
+            args = (user_id, ev.key, ev.device_id or "", ts)
+            if not evidence_sample_ok(*args):
                 continue
-        row = ContextEvidence(
-            user_id=user_id,
-            external_id=ev.external_id or None,
-            evidence_key=ev.key,
-            value=json.dumps(ev.value),
-            timestamp=ts,
-            source_id=ev.source_id or None,
-            device_id=ev.device_id or None,
-            prediction_id=ev.prediction_id or None,
-            observation_id=ev.observation_id or None,
-            model_id=ev.model_id or None,
-            model_version=ev.model_version or None,
-            confidence=ev.confidence,
-            execution_class=ev.execution_class or None,
-            provenance=json.dumps(ev.provenance or {}))
-        db.add(row)
-        out.append(row)
-    db.commit()
+            reservations.append(args)
+            row = ContextEvidence(
+                user_id=user_id,
+                external_id=ev.external_id or None,
+                evidence_key=ev.key,
+                value=json.dumps(ev.value),
+                timestamp=ts,
+                source_id=ev.source_id or None,
+                device_id=ev.device_id or None,
+                prediction_id=ev.prediction_id or None,
+                observation_id=ev.observation_id or None,
+                model_id=ev.model_id or None,
+                model_version=ev.model_version or None,
+                confidence=ev.confidence,
+                execution_class=ev.execution_class or None,
+                provenance=json.dumps(ev.provenance or {}))
+            db.add(row)
+            out.append(row)
+        db.commit()
+    except Exception:
+        db.rollback()
+        for args in reservations:
+            evidence_sample_release(*args)
+        raise
     for row in out:
         db.refresh(row)
     return out

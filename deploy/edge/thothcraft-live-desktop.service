@@ -1,0 +1,15 @@
+[Unit]
+Description=Thothcraft consented live desktop host
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/thothcraft/live-desktop.env
+ExecStart=%h/.local/share/thothcraft/live-desktop-venv/bin/python %h/.local/share/thothcraft/live-desktop-host.py $THOTH_DESKTOP_FLAGS
+# Portal permission is explicit. Do not loop on cancellation or loss of access.
+Restart=no
+UMask=0077
+
+[Install]
+WantedBy=graphical-session.target

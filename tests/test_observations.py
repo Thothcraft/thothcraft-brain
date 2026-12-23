@@ -226,3 +226,30 @@ def test_non_occupancy_prediction_does_not_touch_occupancy(
         "runtime_model_id": "face-emb"})
     assert session.query(ContextState).filter_by(
         state_key="occupancy.v1").count() == 0
+
+
+
+def test_delayed_evidence_fills_earlier_bucket(session):
+    frame = {"items": [
+        _item(observation_id="new", timestamp=180.0, subject="device:late"),
+        _item(observation_id="old", timestamp=60.0, subject="device:late"),
+        _item(observation_id="duplicate-bucket", timestamp=181.0, subject="device:late"),
+    ]}
+    out = ingest_observation_batch(session, 1, "late-node", frame)
+    assert out["stored"] == 2
+    assert out["deduplicated"] == 1
+
+
+def test_zero_confidence_and_stale_state_replay(session):
+    def obs(oid, ts, confidence, motion):
+        return _item(schema="context.state.v1", observation_id=oid, timestamp=ts,
+                     subject="device:zero", value={"key": "activity.motion.v1",
+                     "entity_id": "device:zero", "value": motion,
+                     "confidence": confidence, "estimator": "imu"})
+    ingest_observation_batch(session, 1, "zero-node", {"items": [
+        obs("current", 300.0, 0.0, "unknown"),
+        obs("old-state", 120.0, 0.8, "moving"),
+    ]})
+    st = session.query(ContextState).filter_by(entity_id="device:zero").one()
+    assert st.confidence == 0.0
+    assert json.loads(st.value) == "unknown"
