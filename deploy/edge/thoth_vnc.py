@@ -120,7 +120,10 @@ class MutterSession:
              'NotifyPointerMotionAbsolute',
              GLib.Variant('(sdd)', (self.stream_path, float(x), float(y))))
 
+    _X11_TO_EVDEV_BUTTON = {1: 0x110, 2: 0x112, 3: 0x111, 8: 0x113, 9: 0x114}
+
     def pointer_button(self, button, pressed):
+        button = self._X11_TO_EVDEV_BUTTON.get(button, button)
         call('org.gnome.Mutter.RemoteDesktop', self.rd_path,
              'org.gnome.Mutter.RemoteDesktop.Session',
              'NotifyPointerButton', GLib.Variant('(ib)', (button, pressed)))
@@ -410,6 +413,17 @@ class ControlHandler(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Type', 'image/png')
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == '/screen':
+            _, w, h, _ = self.mgr.frame()
+            if not w:
+                self.send_error(503, 'no frame yet')
+                return
+            body = json.dumps({'width': w, 'height': h}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
         else:

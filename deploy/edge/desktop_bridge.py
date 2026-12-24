@@ -30,6 +30,8 @@ PLATFORM = os.getenv("THOTH_HOST_PLATFORM", "linux")
 EVDEV_KEYSYM = table_for(PLATFORM)
 EVDEV_BUTTON = buttons_for(PLATFORM)
 
+SCREEN_W, SCREEN_H = 1, 1
+
 
 def req(method, url, token="", body=None, headers=None, timeout=10, binary=False):
     h = dict(headers or {})
@@ -73,6 +75,17 @@ def register(token):
             time.sleep(8)
 
 
+def screen_size():
+    """Full-resolution screen size from the control API (cached per session)."""
+    while True:
+        try:
+            out = req("GET", VNC + "/screen", timeout=5)
+            return out["width"], out["height"]
+        except Exception as e:
+            print("screen:", e, file=sys.stderr)
+            time.sleep(2)
+
+
 def jpeg_frame():
     from PIL import Image
     png = req("GET", VNC + f"/frame.png?scale={SCALE}", binary=True, timeout=15)
@@ -86,7 +99,9 @@ def vnc_input(command):
     kind = command.get("kind")
     try:
         if kind == "move":
-            op = {"op": "move", "x": command["x"], "y": command["y"]}
+            # broker x/y are normalized 0..1; the injector wants native pixels
+            w, h = SCREEN_W, SCREEN_H
+            op = {"op": "move", "x": command["x"] * w, "y": command["y"] * h}
         elif kind == "button":
             op = {"op": "button", "button": EVDEV_BUTTON.get(command.get("code")),
                   "pressed": bool(command.get("down"))}
@@ -110,6 +125,7 @@ def vnc_input(command):
 
 
 def main():
+    global SCREEN_W, SCREEN_H
     if not KEY:
         sys.exit("THOTH_EDGE_ACCESS_KEY is required")
     while True:
@@ -118,6 +134,7 @@ def main():
             host_token = register(token)
         except urllib.error.HTTPError:
             continue
+        SCREEN_W, SCREEN_H = screen_size()
         last_frame = 0.0
         try:
             while True:

@@ -59,7 +59,7 @@ LINUX.update({
 for _i in range(10):
     LINUX[59 + _i] = 0xFFBE + _i  # F1-F10
 LINUX[87], LINUX[88] = 0xFFC8, 0xFFC9  # F11, F12
-LINUX_BUTTONS = {272: 1, 274: 2, 273: 3}  # evdev -> X button number
+LINUX_BUTTONS = {272: 272, 273: 273, 274: 274}  # mutter takes evdev buttons
 
 # ------------------------------------------------------------------ macOS ---
 # CGKeyCode values, ANSI layout (keycodes.h / Events.h kVK_*).
