@@ -216,7 +216,7 @@ class Broker:
                 raise HTTPException(409, "Agent input disabled or human viewer has control")
             if authority is not None and authority != (host.secret, host.authority):
                 raise HTTPException(409, "Input authority changed; restart from a fresh observation")
-            if len(host.commands) + len(commands) > 64:
+            if len(host.commands) + len(commands) > 2048:
                 raise HTTPException(429, "Input queue full")
             host.commands.extend(command.model_dump() for command in commands)
 
