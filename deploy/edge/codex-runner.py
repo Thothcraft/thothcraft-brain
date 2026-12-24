@@ -10,6 +10,8 @@ import json
 import logging
 import os
 import secrets
+import select
+import socket
 from pathlib import Path
 import signal
 import tempfile
@@ -471,7 +473,26 @@ class Handler(BaseHTTPRequestHandler):
             self.server.loop)
         self.server.inflight.add(future)
         try:
-            result = future.result(timeout=1800)
+            # Cancel the turn if the caller disconnects; otherwise the orphaned
+            # job keeps a model slot busy long after the HTTP response is moot.
+            waited = 0.0
+            while waited < 1800:
+                try:
+                    result = future.result(timeout=2)
+                    break
+                except FutureTimeout:
+                    waited += 2
+                    readable, _, _ = select.select([self.connection], [], [], 0)
+                    if readable:
+                        try:
+                            if not self.connection.recv(1, socket.MSG_PEEK):
+                                future.cancel()
+                                return
+                        except OSError:
+                            future.cancel()
+                            return
+            else:
+                raise FutureTimeout
         except FutureCancelled:
             return self.reply(499, {})
         except Busy:
