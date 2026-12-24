@@ -113,15 +113,16 @@ async def decide(goal, history, image):
                "response_format": {"type": "json_object"}}
     if effort := os.getenv("THOTH_VISION_REASONING_EFFORT", "none"):
         payload["reasoning_effort"] = effort
-    timeout = float(os.getenv("THOTH_VISION_TIMEOUT_S", "120"))
+    timeout = float(os.getenv("THOTH_VISION_TIMEOUT_S") or "120")
     async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
         result = await client.post(endpoint, json=payload)
         result.raise_for_status()
         return Action.model_validate_json(result.json()["choices"][0]["message"]["content"])
 
 
-async def run(owner, goal, progress, *, planner=None, source=None, limit=30,
-              settle=float(os.getenv("THOTH_DESKTOP_SETTLE_S", "1.0"))):
+async def run(owner, goal, progress, *, planner=None, source=None,
+              limit=int(os.getenv("THOTH_DESKTOP_LIMIT") or "45"),
+              settle=float(os.getenv("THOTH_DESKTOP_SETTLE_S") or "1.0")):
     """One bounded GUI task. No screenshot persistence or remote vision fallback."""
     if source is None:
         from server.remote_desktop import broker
@@ -130,7 +131,7 @@ async def run(owner, goal, progress, *, planner=None, source=None, limit=30,
     if not goal.strip() or len(goal) > 4000:
         raise ValueError("Specify a bounded GUI task")
     history, authority = [], None
-    deadline = time.monotonic() + float(os.getenv("THOTH_DESKTOP_BUDGET_S", "900"))
+    deadline = time.monotonic() + float(os.getenv("THOTH_DESKTOP_BUDGET_S") or "900")
     try:
         for index in range(limit):
             if time.monotonic() >= deadline:
@@ -142,7 +143,7 @@ async def run(owner, goal, progress, *, planner=None, source=None, limit=30,
             progress(f"Observing desktop ({index + 1}/{limit})")
             try:
                 action = await asyncio.wait_for(planner(goal, history, screen),
-                                                timeout=min(float(os.getenv("THOTH_VISION_TIMEOUT_S", "120")) + 30,
+                                                timeout=min(float(os.getenv("THOTH_VISION_TIMEOUT_S") or "120") + 30,
                                                             max(.1, deadline - time.monotonic())))
             except (asyncio.TimeoutError, httpx.TimeoutException):
                 if time.monotonic() >= deadline:
