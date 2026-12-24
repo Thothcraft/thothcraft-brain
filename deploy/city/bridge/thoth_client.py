@@ -13,3 +13,5 @@ class CityGovernor:
         if decision not in ("approve","reject"):raise ValueError("Use approve or reject.")
         return self._request("/decision",{"id":proposal_id,"decision":decision})
     def address(self,text):return self._request("/address",{"text":text})
+    def task(self,text):return self._request("/task",{"text":text})
+    def announce(self,text):return self._request("/announce",{"text":text})

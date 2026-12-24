@@ -65,14 +65,31 @@ def sync(engine, data):
     return created
 
 
+def current_activity(engine):
+    """Title of the work Thoth is overseeing right now; None when idle."""
+    for status in ("running", "waiting", "pending_approval"):
+        for t in engine.list(50):
+            if t.get("status") == status:
+                return str(t.get("title") or (t.get("params") or {}).get("title") or "a task")
+    return None
+
+
 async def watch(engine, interval=60):
     if not _url():
         return
+    last_label = None
     while True:
         try:
             await asyncio.to_thread(request, "/refresh", {})
             await asyncio.sleep(3)
             sync(engine, await asyncio.to_thread(report))
+            # Keep the governor's in-world nameTag reflecting the live task.
+            label = (await asyncio.to_thread(current_activity, engine)) or "At the council"
+            if label != last_label:
+                await asyncio.to_thread(request, "/task", {"text": label[:120]})
+                if last_label is not None and label != "At the council":
+                    await asyncio.to_thread(request, "/announce", {"text": "Now overseeing: " + label[:160]})
+                last_label = label
         except Exception as exc:
             log.debug("city poll failed: %s", exc)
         await asyncio.sleep(interval)

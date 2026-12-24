@@ -12,20 +12,26 @@ function objective(name){return world.scoreboard.getObjective(name)}
 function ready(){try{return objective("tc_city")?.getScore("Ready")===1}catch{return false}}
 function load(){try{let b=world.getDynamicProperty(PROP+".active");if(typeof b!=="string")return null;let n=world.getDynamicProperty(PROP+"."+b+".n");if(typeof n!=="number"||n<1||n>50)throw new Error("invalid save page count");let json="";for(let i=0;i<n;i++){let p=world.getDynamicProperty(PROP+"."+b+"."+i);if(typeof p!=="string")throw new Error("missing save page");json+=p}let parsed=JSON.parse(json);if(parsed.schema!==1||!Array.isArray(parsed.citizens))throw new Error("unsupported state schema");bank=b;return parsed}catch(e){warn("restore failed; refusing to overwrite save: "+e);throw e}}
 function save(){if(!state)return;let data=JSON.stringify(state),b=bank==="A"?"B":"A",n=Math.ceil(data.length/12000);if(n>50)throw new Error("state exceeded page budget");for(let i=0;i<n;i++)world.setDynamicProperty(PROP+"."+b+"."+i,data.slice(i*12000,(i+1)*12000));world.setDynamicProperty(PROP+"."+b+".n",n);world.setDynamicProperty(PROP+".active",b);bank=b}
-function cityReport(){if(state){let r=report(state);r.status="ready";r.revision=state.day;r.avatars=living(state).filter(c=>c.avatar).length;console.warn("[TC_REPORT]"+JSON.stringify(r));return r}console.warn("[TC_REPORT]"+JSON.stringify({status:"not-ready"}));return null}
+function thothEntity(){try{return [...world.getDimension("overworld").getEntities({tags:["tc_governor"]})][0]??null}catch{return null}}
+function cityReport(){if(state){let r=report(state);r.status="ready";r.revision=state.day;r.avatars=living(state).filter(c=>c.avatar).length;
+ let thoth=state.citizens.find(c=>c.id==="THOTH");r.thoth={task:state.thothTask??null,routine:thoth?routine(thoth,tick):null};
+ let e=thothEntity();if(e)r.thoth.pos=[Math.round(e.location.x*10)/10,Math.round(e.location.y*10)/10,Math.round(e.location.z*10)/10];
+ console.warn("[TC_REPORT]"+JSON.stringify(r));return r}console.warn("[TC_REPORT]"+JSON.stringify({status:"not-ready"}));return null}
 function stocksSync(){let obj=objective("tc_city");if(!obj||!state)return;let keys={food:"Food",treasury:"Treasury",security:"Security"};
   if(state.lastExternal){let diff={};for(const [k,n] of Object.entries(keys)){let v=obj.getScore(n);if(Number.isFinite(v))diff[k]=v-state.lastExternal[k]}applyExternal(state,diff)}
   let current={};for(const [k,n] of Object.entries(keys)){current[k]=Math.floor(state[k]);obj.setScore(n,current[k])}state.lastExternal=current;
   obj.setScore("Day",state.day);let pop=living(state).length;obj.setScore("Price",state.food<pop*2?3:state.food<pop*4?2:1);obj.setScore("Event",{"calm":0,"drought":1,"festival":2,"border threat":3}[state.event]??0);
   try{world.getDimension("overworld").runCommand("function city/beacons")}catch{}
 }
-function init(){if(!ready())return false;if(state)return true;state=load()??createState();tick=state.elapsedTicks??0;stocksSync();save();cityReport();warn("Living City engine initialized. "+living(state).length+" residents.");return true}
+function init(){if(!ready())return false;if(state)return true;state=load()??createState();tick=state.elapsedTicks??0;
+ try{world.getDimension("overworld").runCommand("tickingarea add 8 -58 -125 56 -50 -57 tc_governor")}catch{}
+ stocksSync();save();cityReport();warn("Living City engine initialized. "+living(state).length+" residents.");return true}
 function players(){return world.getAllPlayers()}
 function near(p,x,z,r){try{return p.dimension.id==="minecraft:overworld"&&Math.abs(p.location.y+54)<50&&Math.hypot(p.location.x-x,p.location.z-z)<=r}catch{return false}}
 function visitSync(){let ps=players(),newOnline=new Set();for(let p of ps){newOnline.add(p.id);if(online.has(p.id))continue;
  let v=recordVisit(state,p.name);try{p.addTag("tc_visitor");let rep=objective("tc_rep");if(rep&&(rep.getScore(p)??0)<3)rep.setScore(p,3)}catch(e){warn("visitor reputation: "+e)}
  p.sendMessage("§6Welcome, honored visitor "+p.name+". §rVisit #"+v.visits+". Thoth receives visitors in the royal citadel. Your residence is at X 147, Z 203.");
- p.sendMessage("§7Schools and research: east wing. Families and nursery: west wing. Interact with a named citizen to learn about them.");
+ p.sendMessage("§7Speak with Thoth in the citadel — in person or by chat. What he is working on is written above his head.");
 }online=newOnline;}
 function placeFor(c){let activity=routine(c,tick),family=Number(c.family.slice(1))||1,a;
  if(activity==="home")a=homes[(family-1)%homes.length];
@@ -39,16 +45,17 @@ function placeFor(c){let activity=routine(c,tick),family=Number(c.family.slice(1
  else a=anchors[activity]??anchors.official;
  let hash=c.id==="THOTH"?0:Number(c.id.slice(1))||0;let o=offsets[hash%offsets.length];return {x:a[0]+o[0]+.5,y:-54,z:a[1]+o[1]+.5}}
 function safeBlock(dim,l){try{let b={x:Math.floor(l.x),y:Math.floor(l.y),z:Math.floor(l.z)},foot=dim.getBlock(b),head=dim.getBlock({...b,y:b.y+1}),floor=dim.getBlock({...b,y:b.y-1});return foot?.typeId==="minecraft:air"&&head?.typeId==="minecraft:air"&&floor&&floor.typeId!=="minecraft:air"&&floor.typeId!=="minecraft:water"}catch{return false}}
-function label(c){return c.id==="THOTH"?"§6Thoth — Governor§r":c.name+" · "+(stage(c)==="adult"?c.role:stage(c))}
+function label(c){return c.id==="THOTH"?"§6Thoth — "+(state&&state.thothTask?String(state.thothTask).slice(0,48):"Governor")+"§r":c.name+" · "+(stage(c)==="adult"?c.role:stage(c))}
 function syncAvatars(){let dim=world.getDimension("overworld"),ps=players(),existing=new Set();
- for(const e of dim.getEntities({tags:[TAG]})){try{let id=e.getDynamicProperty("tc.id"),c=state.citizens.find(x=>x.id===id);if(!c||!c.alive||existing.has(id)){e.remove();continue}existing.add(id);c.avatar=true;c.avatarId=e.id;e.nameTag=label(c);
+ for(const e of dim.getEntities({tags:[TAG]})){try{let id=e.getDynamicProperty("tc.id"),c=state.citizens.find(x=>x.id===id);if(!c||!c.alive||c.id!=="THOTH"||existing.has(id)){e.remove();continue}existing.add(id);c.avatar=true;c.avatarId=e.id;e.nameTag=label(c);
  let dest=placeFor(c);if(Math.hypot(e.location.x-dest.x,e.location.z-dest.z)>24&&!ps.some(p=>near(p,e.location.x,e.location.z,24)||near(p,dest.x,dest.z,24))&&safeBlock(dim,dest)){try{e.teleport(dest)}catch{}}
 }catch{}}
- let spawned=0;
- for(const c of living(state)){if(spawned>=5)break;if(c.avatar||existing.has(c.id))continue;let l=placeFor(c);if(!ps.some(p=>near(p,l.x,l.z,45)))continue;
-  if(!safeBlock(dim,l))continue;
-  try{let e=dim.spawnEntity("minecraft:villager_v2",l);e.addTag(TAG);if(c.id==="THOTH")e.addTag("tc_governor");e.setDynamicProperty("tc.id",c.id);e.nameTag=label(c);c.avatar=true;c.avatarId=e.id;spawned++}catch(err){warn("avatar "+c.id+" materialization deferred: "+err)}
- }
+ // Only the governor is embodied. Every other citizen is a logical record in the
+ // simulation; Thoth is the single character visitors meet in-world.
+ let thoth=state.citizens.find(c=>c.id==="THOTH"&&c.alive);
+ if(thoth&&!thoth.avatar&&!existing.has("THOTH")){let l=placeFor(thoth);if(safeBlock(dim,l)){
+  try{let e=dim.spawnEntity("minecraft:villager_v2",l);e.addTag(TAG);e.addTag("tc_governor");e.setDynamicProperty("tc.id","THOTH");e.nameTag=label(thoth);thoth.avatar=true;thoth.avatarId=e.id}catch(err){warn("governor materialization deferred: "+err)}
+ }}
 }
 function heartbeat(){try{
  if(!init())return;
@@ -61,8 +68,13 @@ system.runInterval(heartbeat,100);
 if(world.afterEvents.playerInteractWithEntity)world.afterEvents.playerInteractWithEntity.subscribe(ev=>{
  try{if(!state||!ev.target.hasTag(TAG))return;let id=ev.target.getDynamicProperty("tc.id"),c=state.citizens.find(x=>x.id===id&&x.alive);if(!c)return;
  let key=ev.player.id+"|"+id,now=system.currentTick;if(now-(lastTalk.get(key)??-999)<40)return;lastTalk.set(key,now);
- let v=recordInteraction(state,ev.player.name,c);if((v.contacts?.[c.id]??0)>1)ev.player.sendMessage("§7"+c.name+" recognizes you from previous conversations.");ev.player.sendMessage("§6"+c.name+"§r: "+citizenDialogue(state,c,ev.player.name));if(c.id==="THOTH"){if(state.governorAddress)ev.player.sendMessage("§6Thoth§r: "+state.governorAddress);ev.player.sendMessage("§7You are our honored visitor. Previous game visits: "+v.visits+". Guest residence: X 147, Z 203.");}save();
+ let v=recordInteraction(state,ev.player.name,c);if((v.contacts?.[c.id]??0)>1)ev.player.sendMessage("§7"+c.name+" recognizes you from previous conversations.");ev.player.sendMessage("§6"+c.name+"§r: "+citizenDialogue(state,c,ev.player.name));if(c.id==="THOTH"){if(state.thothTask)ev.player.sendMessage("§7Thoth is currently: "+state.thothTask);if(state.governorAddress)ev.player.sendMessage("§6Thoth§r: "+state.governorAddress);ev.player.sendMessage("§7You are our honored visitor. Previous game visits: "+v.visits+". Guest residence: X 147, Z 203.");}save();
  }catch(e){warn("dialogue: "+e)}
+});
+// Player chat is forwarded to the bridge ([TC_CHAT]), which relays it to Thoth's
+// unified conversation and tells the reply back in-world. Chat is never cancelled.
+if(world.beforeEvents.chatSend)world.beforeEvents.chatSend.subscribe(ev=>{
+ try{let t=(ev.message||"").trim();if(!t||t.length>400)return;console.warn("[TC_CHAT]"+JSON.stringify({player:ev.sender?.name??"unknown",text:t}))}catch{}
 });
 world.afterEvents.entityDie.subscribe(ev=>{try{if(!state)return;let c=state.citizens.find(x=>x.alive&&x.avatarId===ev.deadEntity.id);if(!c)return;if(c.id==="THOTH"){c.avatar=false;c.avatarId=null;warn("Governor avatar will be restored; logical governor remains.")}else removeCitizen(state,c.id,"in-game death");save()}catch(e){warn("death event: "+e)}});
 system.afterEvents.scriptEventReceive.subscribe(ev=>{
@@ -71,6 +83,7 @@ system.afterEvents.scriptEventReceive.subscribe(ev=>{
  if(ev.sourceType!==ScriptEventSource.Server){warn("Ignored unauthorized non-console policy event.");return}
  if(!state){cityReport();return}
  if(ev.id==="thoth:address"){try{let payload=JSON.parse(ev.message);if(typeof payload.text!=="string"||payload.text.length<1||payload.text.length>400||/[\x00-\x1f]/.test(payload.text))throw new Error("invalid address");state.governorAddress=payload.text;save();console.warn("[TC_ADDRESS]"+JSON.stringify({ok:true}));cityReport()}catch(e){warn("address: "+e)}return}
+ if(ev.id==="thoth:task"){try{let p=JSON.parse(ev.message);if(typeof p.text!=="string"||p.text.length<1||p.text.length>120||/[\x00-\x1f]/.test(p.text))throw new Error("invalid task");state.thothTask=p.text;let e=thothEntity();if(e)e.nameTag=label(state.citizens.find(c=>c.id==="THOTH"));save();console.warn("[TC_TASK]"+JSON.stringify({ok:true}));cityReport()}catch(e){warn("task: "+e)}return}
  if(ev.id==="thoth:decision"){try{let p=JSON.parse(ev.message);if(!/^P[0-9]+$/.test(p.id)||!["approve","reject"].includes(p.decision))throw new Error("invalid policy decision");
  let result=applyDecision(state,p.id,p.decision);stocksSync();save();console.warn("[TC_DECISION]"+JSON.stringify({id:p.id,decision:p.decision,...result}));cityReport();
  }catch(e){warn("decision: "+e)}} 

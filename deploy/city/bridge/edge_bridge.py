@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Local-only policy gateway; owns the official BDS child process, no LLM."""
-import argparse, hmac, json, os, re, signal, subprocess, sys, threading, time
+import argparse, hmac, json, os, re, signal, subprocess, sys, threading, time, urllib.request
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-REPORT="[TC_REPORT]"; DECISION="[TC_DECISION]"
+REPORT="[TC_REPORT]"; DECISION="[TC_DECISION]"; CHAT="[TC_CHAT]"
 def parse_line(line, marker=REPORT):
     i=line.find(marker)
     if i<0:return None
@@ -21,18 +22,31 @@ def address_command(data):
     text=data["text"]
     if not isinstance(text,str) or not 1<=len(text)<=400 or any(ord(c)<32 for c in text):raise ValueError("Invalid address")
     return "scriptevent thoth:address "+json.dumps({"text":text},ensure_ascii=True,separators=(",",":"))
+def task_command(data):
+    if not isinstance(data,dict) or set(data)!={"text"}:raise ValueError("Expected text only")
+    text=data["text"]
+    if not isinstance(text,str) or not 1<=len(text)<=120 or any(ord(c)<32 for c in text):raise ValueError("Invalid task text")
+    return "scriptevent thoth:task "+json.dumps({"text":text},ensure_ascii=True,separators=(",",":"))
+def announce_command(data):
+    if not isinstance(data,dict) or set(data)!={"text"}:raise ValueError("Expected text only")
+    text=data["text"]
+    if not isinstance(text,str) or not 1<=len(text)<=240 or any(ord(c)<32 for c in text):raise ValueError("Invalid announcement")
+    return 'tellraw @a '+json.dumps({"rawtext":[{"text":"§6Thoth: §f"+text}]},ensure_ascii=True,separators=(",",":"))
 class Bridge:
     def __init__(self,token,proc):
         self.token=token;self.proc=proc;self.report=None;self.report_at=None;self.last_result=None;self.lock=threading.RLock()
+        self.chat=deque(maxlen=50)
     def submit(self,cmd):
         if self.proc.poll() is not None:raise RuntimeError("Bedrock server is stopped")
         if "\n" in cmd or "\r" in cmd:raise ValueError("Multiline commands forbidden")
         with self.lock:self.proc.stdin.write(cmd+"\n");self.proc.stdin.flush()
     def ingest(self,line):
-        r=parse_line(line);d=parse_line(line,DECISION)
+        r=parse_line(line);d=parse_line(line,DECISION);c=parse_line(line,CHAT)
         with self.lock:
             if r is not None:self.report=r;self.report_at=time.time()
             if d is not None:self.last_result=d
+            if isinstance(c,dict) and isinstance(c.get("player"),str) and isinstance(c.get("text"),str) and c["text"].strip():
+                self.chat.append({"player":c["player"][:64],"text":c["text"][:400]})
     def read_report(self):
         with self.lock:
             return {"report":self.report,"ageSeconds":round(time.time()-self.report_at,2) if self.report_at else None,"lastDecision":self.last_result}
@@ -72,11 +86,15 @@ def handler(bridge):
                 try:bridge.submit("scriptevent thoth:status");self.reply(202,{"queued":True})
                 except Exception as e:self.reply(503,{"error":str(e)})
                 return
-            if self.path not in ("/decision","/address"):self.reply(404,{"error":"not found"});return
+            if self.path not in ("/decision","/address","/task","/announce"):self.reply(404,{"error":"not found"});return
             try:
                 n=int(self.headers.get("Content-Length","0"))
                 if n<1 or n>4096:raise ValueError("Request body must be 1–4096 bytes")
                 data=json.loads(self.rfile.read(n))
+                if self.path=="/task":
+                    bridge.submit(task_command(data));self.reply(202,{"queued":True});return
+                if self.path=="/announce":
+                    bridge.submit(announce_command(data));self.reply(202,{"queued":True});return
                 if self.path=="/address":
                     bridge.submit(address_command(data));self.reply(202,{"queued":True,"note":"Governor address will be used on the next Thoth interaction."});return
                 cmd=decision_command(data)
@@ -126,6 +144,41 @@ def main():
                         try:b.submit(line.rstrip("\r\n"))
                         except Exception as e:print("console:",e,file=sys.stderr)
         threading.Thread(target=fifo_console,daemon=True).start()
+    brain=os.environ.get("THOTH_BRAIN_URL","").rstrip("/");chat_key=os.environ.get("THOTH_CHAT_KEY","")
+    if brain and chat_key:
+        # Minecraft chat -> Thoth's unified conversation -> spoken back in-world.
+        # Tasks created this way stay approval-gated (autostart never sent as true).
+        def chat_worker():
+            token=[None,0.0]
+            def bearer():
+                if token[0] and time.time()<token[1]:return token[0]
+                req=urllib.request.Request(brain+"/v1/edge/session",data=json.dumps({"secret":chat_key}).encode(),
+                                           headers={"Content-Type":"application/json"},method="POST")
+                with urllib.request.urlopen(req,timeout=10) as res:t=json.load(res)["access_token"]
+                token[0]=t;token[1]=time.time()+36000;return t
+            while not stop.is_set():
+                item=None
+                with b.lock:
+                    if b.chat:item=b.chat.popleft()
+                if item is None:stop.wait(.4);continue
+                try:
+                    body=json.dumps({"text":item["player"]+": "+item["text"],"source":"minecraft","autostart":False}).encode()
+                    req=urllib.request.Request(brain+"/v1/thoth/chat",data=body,
+                                               headers={"Authorization":"Bearer "+bearer(),"Content-Type":"application/json"},method="POST")
+                    with urllib.request.urlopen(req,timeout=90) as res:r=json.load(res)
+                    if r.get("mode")=="reply" and r.get("reply"):
+                        b.submit(announce_command({"text":str(r["reply"])[:240]}))
+                    else:
+                        title=str((r.get("task") or {}).get("title") or "your request")[:120]
+                        try:b.submit(task_command({"text":title}))
+                        except Exception:pass
+                        b.submit(announce_command({"text":"I've queued \""+title[:160]+'" — awaiting your approval.'}))
+                except Exception as e:
+                    print("chat relay:",e,file=sys.stderr)
+                    try:b.submit(announce_command({"text":"I can't reach my mind right now — try again shortly."}))
+                    except Exception:pass
+        threading.Thread(target=chat_worker,daemon=True).start()
+        print("Thoth chat relay enabled -> "+brain,flush=True)
     def stopping(*_):stop.set()
     signal.signal(signal.SIGINT,stopping);signal.signal(signal.SIGTERM,stopping)
     print(f"Thoth city bridge listening only on 127.0.0.1:{args.port}",flush=True)
