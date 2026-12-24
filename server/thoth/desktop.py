@@ -14,7 +14,7 @@ import time
 
 import httpx
 from PIL import Image, ImageChops, ImageStat
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from typing import Literal
 
 from server.remote_desktop import Input
@@ -24,7 +24,7 @@ from .inference import local_endpoint
 class Action(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["click", "key", "type", "scroll", "wait", "done", "blocked"]
-    reason: str = Field(min_length=1, max_length=500)
+    reason: str = Field(default="", max_length=500)
     x: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
     y: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
     key: int | None = Field(default=None, ge=1, le=255)
@@ -109,7 +109,10 @@ async def decide(goal, history, image):
                                 {"type": "text", "text": json.dumps({"approved_goal": goal, "recent_actions": history[-6:]})},
                                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(image).decode()}}]}],
                "response_format": {"type": "json_object"}}
-    async with httpx.AsyncClient(trust_env=False, timeout=60) as client:
+    if effort := os.getenv("THOTH_VISION_REASONING_EFFORT", "none"):
+        payload["reasoning_effort"] = effort
+    timeout = float(os.getenv("THOTH_VISION_TIMEOUT_S", "120"))
+    async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
         result = await client.post(endpoint, json=payload)
         result.raise_for_status()
         return Action.model_validate_json(result.json()["choices"][0]["message"]["content"])
@@ -134,7 +137,16 @@ async def run(owner, goal, progress, *, planner=None, source=None, limit=30, set
                 raise RuntimeError("Human took control; retry explicitly to resume this task")
             authority = current
             progress(f"Observing desktop ({index + 1}/{limit})")
-            action = await asyncio.wait_for(planner(goal, history, screen), timeout=min(65, max(.1, deadline-time.monotonic())))
+            try:
+                action = await asyncio.wait_for(planner(goal, history, screen),
+                                                timeout=min(float(os.getenv("THOTH_VISION_TIMEOUT_S", "120")) + 30,
+                                                            max(.1, deadline - time.monotonic())))
+            except (ValidationError, ValueError) as exc:
+                history.append(f"Invalid action JSON ({str(exc).splitlines()[0][:120]}); follow the field rules")
+                continue
+            if action.action in ("done", "blocked") and not action.reason.strip():
+                history.append(f"{action.action} needs a reason citing visible evidence")
+                continue
             latest, _, current = source.agent_observation(owner)
             if current != authority:
                 raise RuntimeError("Input authority changed while planning")
@@ -145,7 +157,11 @@ async def run(owner, goal, progress, *, planner=None, source=None, limit=30, set
                 return {"status": "failed", "output": "Owner attention required: " + action.reason}
             if action.action == "done":
                 return {"status": "done", "output": action.reason, "verified": "Vision model observed completion (owner review recommended)"}
-            batch = inputs(action)
+            try:
+                batch = inputs(action)
+            except ValueError as exc:
+                history.append(f"Invalid {action.action} action: {exc}; retry with valid fields")
+                continue
             if batch:
                 source.agent_batch(owner, batch, authority)
             history.append(f"{action.action}: {action.reason}")

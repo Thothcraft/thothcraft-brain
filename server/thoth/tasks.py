@@ -348,6 +348,11 @@ class Engine:
                 params = {**params, **bp}
                 part = expand(block["template"], params, prefix=f"b{i + 1}/", needs=previous)
                 previous = [s["id"] for s in part]
+                # Same-named params across blocks (e.g. `prompt`) collide in the
+                # merged task params — each step remembers its own block's view
+                # so control-modify refills the right values.
+                for s in part:
+                    s["__params__"] = bp
                 steps += part
             template = blocks[0]["template"] if len(blocks) == 1 else "composed"
         else:
@@ -492,7 +497,10 @@ class Engine:
                 raw = s["spec"].get("__raw__")
                 if raw is None:
                     continue
-                spec = fill(raw, params)
+                bp = s["spec"].get("__params__") or {}
+                view = {**params, **bp,
+                        **{k: v for k, v in patch.items() if k in bp}}
+                spec = fill(raw, view)
                 spec["__raw__"] = raw
                 spec["__raw_title__"] = s["spec"].get("__raw_title__", s["title"])
                 self._set_step(task_id, s["id"], spec=json.dumps(spec),
@@ -502,8 +510,7 @@ class Engine:
                 if s["id"] != sid or s["status"] != "pending":
                     continue
                 raw = {**s["spec"].get("__raw__", {}), **{k: v for k, v in fields.items() if isinstance(v, str)}}
-                params = task["params"]
-                spec = fill(raw, params)
+                spec = fill(raw, {**task["params"], **(s["spec"].get("__params__") or {})})
                 spec["__raw__"] = raw
                 self._set_step(task_id, s["id"], spec=json.dumps(spec),
                                title=fill(s["spec"].get("__raw_title__", s["title"]), params))
