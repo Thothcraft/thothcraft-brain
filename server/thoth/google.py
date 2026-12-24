@@ -14,7 +14,7 @@ import httpx
 CLIENT_ID = os.getenv("THOTH_GOOGLE_CLIENT_ID", "202264815644.apps.googleusercontent.com")
 CLIENT_SECRET = os.getenv("THOTH_GOOGLE_CLIENT_SECRET", "X4Z3ca8xfWDb1Voo-F9a7ZxJ")
 REDIRECT = "http://127.0.0.1:53682/"
-SCOPE = "https://www.googleapis.com/auth/drive"
+SCOPE = "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/calendar"
 API = "https://www.googleapis.com/drive/v3/files"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 DOC = "application/vnd.google-apps.document"
