@@ -178,10 +178,12 @@ class TaskCreate(BaseModel):
     text: str | None = Field(None, max_length=8000)
     title: str | None = Field(None, max_length=200)
     source: str = Field("desktop", max_length=96)
+    autostart: bool = True
+    blocks: list[dict] | None = None
 
 
 class TaskControl(BaseModel):
-    action: Literal["pause", "resume", "stop", "retry", "augment", "answer", "approve"]
+    action: Literal["pause", "resume", "stop", "retry", "augment", "answer", "approve", "launch", "modify"]
     text: str = Field("", max_length=8000)
     step: str | None = Field(None, max_length=200)
     approve: bool | None = None
@@ -210,7 +212,28 @@ async def create_task(body: TaskCreate, rt=permission("thoth:delegate")):
             raise HTTPException(422, "Pick a template or describe the task")
         planned = await asyncio.to_thread(plan, body.text)
         template, params, title = planned["template"], planned["params"], title or planned["title"]
-    return rt.tasks.create(template, params, title, body.source)
+    if body.blocks:
+        return rt.tasks.create("composed", params, title, body.source,
+                               autostart=body.autostart, blocks=body.blocks)
+    return rt.tasks.create(template, params, title, body.source, autostart=body.autostart)
+
+
+class ChatRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=8000)
+    source: str = Field("desktop", max_length=96)
+    autostart: bool = False
+
+
+@router.post("/chat")
+async def chat(body: ChatRequest, rt=permission("thoth:delegate")):
+    # Fast reply for conversation; approval-gated task graph for requests to act.
+    from .tasks import plan_blocks
+    planned = await asyncio.to_thread(plan_blocks, body.text)
+    if planned["mode"] == "reply":
+        return {"mode": "reply", "reply": planned["reply"]}
+    task = rt.tasks.create("composed", {}, planned["title"], body.source,
+                           autostart=body.autostart, blocks=planned["blocks"])
+    return {"mode": "task", "task": task}
 
 
 @router.get("/tasks/{task_id}")

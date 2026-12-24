@@ -107,6 +107,24 @@ TEMPLATES = {
                    "summary": "Upload {folder}/feedback.md to Drive folder '{drive_folder}'?"},
                   {"id": "upload", "kind": "template", "template": "drive.upload", "title": "Upload to Drive",
                    "needs": ["review"], "params": {"path": "{folder}/feedback.md", "folder": "{drive_folder}"}}]},
+
+    "pdf.create": {
+        "title": "Generate a PDF", "summary": "Agent writes a real PDF file, verified by existence and size.",
+        "params": {"path": "Output .pdf path", "title": "Document title", "text": "Content to include"},
+        "steps": [{"id": "make", "kind": "agent", "title": "Write {path}", "prompt":
+                   "Create a PDF at {path} titled '{title}' containing:\n{text}\n"
+                   "Use python3 — reportlab or fpdf2 if installed, otherwise write a minimal valid PDF by hand. "
+                   "It must be a real, openable PDF file.",
+                   "verify": {"exists": ["{path}"], "min_bytes": 400}}]},
+
+    "file.transfer": {
+        "title": "Transfer a file", "summary": "Agent copies a file between this machine and another device over ssh/scp.",
+        "params": {"src": "Source path or user@host:path", "dst": "Destination path",
+                   "direction": "pull or push"},
+        "steps": [{"id": "copy", "kind": "agent", "title": "Copy {src} to {dst}", "prompt":
+                   "Transfer {src} to {dst} ({direction}). Use scp or rsync over ssh — "
+                   "the Mac is gadmohamed@10.0.0.59. Then verify the destination exists and report its byte size.",
+                   "verify": {"exists": ["{dst}"], "min_bytes": 1}}]},
 }
 
 
@@ -128,6 +146,9 @@ def expand(name, params, prefix="", needs=(), depth=0):
     out, members = [], {}
     for raw in TEMPLATES[name]["steps"]:
         step = fill(raw, params)
+        step["_raw"] = {k: v for k, v in raw.items()
+                        if k not in ("id", "kind", "title", "needs", "group")}
+        step["_raw_title"] = raw.get("title", raw["id"])
         sid = prefix + step["id"]
         inner = [n for d in step.get("needs", []) for n in members.get(prefix + d, [prefix + d])]
         deps = inner or list(needs)
@@ -240,6 +261,7 @@ class Engine:
                              for s in self.db.execute("SELECT * FROM steps WHERE task_id=? ORDER BY ord", (task_id,))]
             done = sum(s["status"] == "done" for s in task["steps"])
             task["progress"] = {"done": done, "total": len(task["steps"])}
+            task["mermaid"] = to_mermaid(task)
         return task
 
     def list(self, limit=30):
@@ -317,17 +339,34 @@ class Engine:
         self.db.execute("UPDATE tasks SET status='paused',error='Brain restarted — resume to continue' "
                         "WHERE status IN ('running','queued','waiting')")
 
-    def create(self, template, params, title=None, source="desktop"):
-        steps = expand(template, params)
+    def create(self, template, params, title=None, source="desktop", autostart=True, blocks=None):
+        if blocks:
+            steps = []
+            previous = []
+            for i, block in enumerate(blocks[:8]):
+                bp = {k: v for k, v in block.get("params", {}).items() if isinstance(v, str)}
+                params = {**params, **bp}
+                part = expand(block["template"], params, prefix=f"b{i + 1}/", needs=previous)
+                previous = [s["id"] for s in part]
+                steps += part
+            template = blocks[0]["template"] if len(blocks) == 1 else "composed"
+        else:
+            steps = expand(template, params)
         task_id = uuid.uuid4().hex[:12]
         now = time.time()
+        state = "queued" if autostart else "pending_approval"
+        fallback = (fill(TEMPLATES[template]["title"], params) if template in TEMPLATES
+                    else (title or "Composed task"))
         self.db.execute("BEGIN")
         try:
             self.db.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?)",
-                            (task_id, title or fill(TEMPLATES[template]["title"], params), template,
-                             json.dumps(params), "queued", "[]", source, "", now, now))
+                            (task_id, title or fallback, template,
+                             json.dumps(params), state, "[]", source, "", now, now))
             for i, s in enumerate(steps):
-                spec = {k: v for k, v in s.items() if k not in ("id", "kind", "title", "needs", "group")}
+                raw = {k: v for k, v in s.get("_raw", s).items() if k not in ("id", "kind", "title", "needs", "group", "_raw")}
+                spec = {k: v for k, v in s.items() if k not in ("id", "kind", "title", "needs", "group", "_raw")}
+                spec["__raw__"] = raw
+                spec["__raw_title__"] = s.get("_raw_title", s.get("title", s["id"]))
                 self.db.execute("INSERT INTO steps VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                 (task_id, s["id"], i, s["kind"], s.get("title", s["id"]), json.dumps(spec),
                                  json.dumps(s["needs"]), s["group"], "pending", "", "", "", "", now))
@@ -335,8 +374,10 @@ class Engine:
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
-        self.rt.events.emit("task.created", task_id, source, title=title or template)
-        self.start(task_id)
+        self.rt.events.emit("task.created", task_id, source, title=title or template,
+                            pending=not autostart)
+        if autostart:
+            self.start(task_id)
         return self.task(task_id)
 
     def start(self, task_id):
@@ -380,6 +421,21 @@ class Engine:
             for s in task["steps"]:
                 if s["status"] in ("pending", "waiting", "running"):
                     self._set_step(task_id, s["id"], status="cancelled")
+        elif action == "launch":
+            if status != "pending_approval":
+                raise HTTPException(409, "Only pending tasks can launch")
+            if text.strip():
+                merged = self._merge_params(task_id, task, text)
+                if merged is not None:
+                    task = self.task(task_id)
+            self._set_task(task_id, status="queued", error="")
+            self.start(task_id)
+        elif action == "modify":
+            if not text.strip():
+                raise HTTPException(422, "New parameters are required")
+            if status not in ("pending_approval", "paused", "waiting"):
+                raise HTTPException(409, "Pause the task before modifying")
+            self._merge_params(task_id, task, text)
         elif action == "augment":
             if not text.strip():
                 raise HTTPException(422, "Add some text")
@@ -418,6 +474,40 @@ class Engine:
             raise HTTPException(422, "Unknown action")
         self._poke(task_id)
         return self.task(task_id)
+
+    def _merge_params(self, task_id, task, text):
+        try:
+            patch = json.loads(text)
+            if not isinstance(patch, dict):
+                raise ValueError
+        except ValueError:
+            raise HTTPException(422, "Modify needs a JSON object of parameters")
+        steps_patch = patch.pop("steps", {})
+        if patch:
+            params = {**task["params"], **{k: v for k, v in patch.items() if isinstance(v, str)}}
+            self._set_task(task_id, params=json.dumps(params))
+            for s in task["steps"]:
+                if s["status"] != "pending":
+                    continue
+                raw = s["spec"].get("__raw__")
+                if raw is None:
+                    continue
+                spec = fill(raw, params)
+                spec["__raw__"] = raw
+                spec["__raw_title__"] = s["spec"].get("__raw_title__", s["title"])
+                self._set_step(task_id, s["id"], spec=json.dumps(spec),
+                               title=fill(spec["__raw_title__"], params))
+        for sid, fields in steps_patch.items():
+            for s in task["steps"]:
+                if s["id"] != sid or s["status"] != "pending":
+                    continue
+                raw = {**s["spec"].get("__raw__", {}), **{k: v for k, v in fields.items() if isinstance(v, str)}}
+                params = task["params"]
+                spec = fill(raw, params)
+                spec["__raw__"] = raw
+                self._set_step(task_id, s["id"], spec=json.dumps(spec),
+                               title=fill(s["spec"].get("__raw_title__", s["title"]), params))
+        return patch
 
     def _interrupt(self, task_id, reason):
         job = self.current.get(task_id)
@@ -563,6 +653,8 @@ class Engine:
         verify = step["spec"].get("verify") or {}
         problems = []
         for path in [p for p in verify.get("exists", []) if p.strip()]:
+            if re.match(r"^[\w.-]+@[\w.-]+:", path):
+                continue  # remote user@host:path — verified by the agent over ssh, not locally
             size = await asyncio.to_thread(host.size, path)
             if size < max(1, int(verify.get("min_bytes", 1))):
                 problems.append(f"{path} missing or too small ({size} bytes)")
@@ -708,3 +800,90 @@ def plan(text):
         raise HTTPException(422, "Could not plan that request")
     result["params"] = {k: str(v) for k, v in result["params"].items()}
     return result
+
+
+def to_mermaid(task):
+    """Render a task's step graph as mermaid source."""
+    shapes = {"approve": ("{", "}"), "verify": ("{{", "}}"), "desktop": ("[", "]")}
+
+    def node_id(step_id):
+        return re.sub(r"\W", "_", step_id)
+
+    def label(step):
+        return step["title"].replace('"', "'").replace("[", "(").replace("]", ")")[:48]
+
+    lines = ["graph LR"]
+    groups = {}
+    for s in task["steps"]:
+        groups.setdefault(s.get("group") or "task", []).append(s)
+    multi = len(groups) > 1
+    for name, members in groups.items():
+        pad = "    "
+        if multi:
+            lines.append(f'  subgraph {re.sub(r"\W", "_", name)}["{name}"]')
+        else:
+            pad = "  "
+        for s in members:
+            open_c, close_c = shapes.get(s["kind"], ("[", "]"))
+            lines.append(f'{pad}{node_id(s["id"])}{open_c}"{label(s)}"{close_c}:::{s["status"]}')
+        if multi:
+            lines.append("  end")
+    for s in task["steps"]:
+        for need in s["needs"]:
+            lines.append(f'  {node_id(need)} --> {node_id(s["id"])}')
+    for status, style in {"pending": "fill:#3a3f4b,color:#c9d1d9", "running": "fill:#1d4ed8,color:#fff",
+                          "waiting": "fill:#b45309,color:#fff", "done": "fill:#15803d,color:#fff",
+                          "failed": "fill:#b91c1c,color:#fff", "cancelled": "fill:#4b5563,color:#9ca3af"}.items():
+        lines.append(f"  classDef {status} {style}")
+    return "\n".join(lines)
+
+
+COMPOSE_SCHEMA = {"type": "object", "properties": {
+    "title": {"type": "string"},
+    "blocks": {"type": "array", "items": {"type": "object", "properties": {
+        "template": {"type": "string", "enum": list(TEMPLATES)},
+        "params": {"type": "object"}}, "required": ["template", "params"]}}},
+    "required": ["blocks", "title"]}
+
+
+def plan_blocks(text):
+    """Route a chat message: conversational reply or an approval-gated task graph."""
+    from .inference import structured
+    route = structured(
+        "Classify the owner's message. mode 'reply': a question, greeting, or anything needing no side "
+        "effects — answer it briefly in 'reply'. mode 'task': the owner wants something DONE on a computer "
+        "(files, downloads, transfers, browsing, docs, sheets, code, mouse/keyboard control). "
+        'Answer exactly like {"mode":"reply","reply":"..."} or {"mode":"task"}.',
+        {"message": text},
+        {"type": "object", "properties": {"mode": {"type": "string", "enum": ["reply", "task"]},
+          "reply": {"type": "string"}}, "required": ["mode"]}, fast=True)
+    if route.get("mode") == "reply":
+        return {"mode": "reply", "reply": str(route.get("reply") or "")}
+    if route.get("mode") != "task":
+        raise HTTPException(422, "Could not plan that request")
+    catalog = {k: {"summary": v["summary"], "params": v["params"]} for k, v in TEMPLATES.items()}
+    result = {}
+    for _ in range(2):
+        result = structured(
+            "Compose the owner's request into a task graph of template blocks, in execution order — each "
+            "block runs after the previous one. Fill every param each block needs; later blocks may "
+            "reuse paths produced by earlier ones. Every block is an object "
+            '{"template": <name>, "params": {...}}. '
+            f"Use absolute paths under {HOME} (Desktop is {HOME}/Desktop). "
+            "Prefer 'desktop.task' for explicitly requested GUI mouse/keyboard operation, 'agent.task' "
+            "when nothing else fits. Title: short imperative.",
+            {"request": text, "templates": catalog}, COMPOSE_SCHEMA)
+        if isinstance(result.get("blocks"), list) and result["blocks"]:
+            break
+    blocks = result.get("blocks")
+    if not isinstance(blocks, list) or not blocks:
+        raise HTTPException(422, "Could not plan that request")
+    for i, block in enumerate(blocks[:8]):
+        if isinstance(block, str):
+            block = {"template": block, "params": {}}
+            blocks[i] = block
+        if not isinstance(block, dict) or block.get("template") not in TEMPLATES:
+            raise HTTPException(422, "Could not plan that request")
+        block["params"] = {k: str(v) for k, v in (block.get("params") or {}).items()
+                           if isinstance(k, str)}
+    return {"mode": "task", "title": str(result.get("title") or "")[:200], "blocks": blocks[:8]}
