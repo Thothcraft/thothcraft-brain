@@ -45,6 +45,8 @@ modifiers (29 Ctrl, 42 Shift, 56 Alt, 125 Super); type: up to 512 US-layout char
 scroll: dy (-10 to 10); wait; done: reason must explain visible evidence of successful completion;
 blocked: reason explains what needs owner attention. Do not report done absent visible evidence.
 Prefer one decisive action per turn; keep type payloads complete rather than splitting text.
+Never repeat an action whose previous attempt left the screen unchanged; change the approach.
+Once an app or window is open and focused, move on to the task's next subgoal immediately.
 """
 
 # US-layout evdev rows. A keyboard configured for another layout is not supported for type.
