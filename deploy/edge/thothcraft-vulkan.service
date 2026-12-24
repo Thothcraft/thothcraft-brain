@@ -1,11 +1,11 @@
 [Unit]
-Description=Thothcraft GPT-OSS 20B inference on llama.cpp Vulkan
+Description=Thothcraft Muse Glimmer 30B inference on llama.cpp Vulkan
 
 [Service]
 Type=simple
 EnvironmentFile=%h/.config/thothcraft/inference.env
 UnsetEnvironment=THOTH_CODEX_TOKEN
-ExecStart=/usr/bin/env ${THOTH_LLAMA_SERVER} --model ${THOTH_CODEX_GGUF} --alias gpt-oss:20b --host 127.0.0.1 --port 18881 --ctx-size ${THOTH_CODEX_CONTEXT} --gpu-layers 99 --flash-attn on --parallel 1 --no-webui
+ExecStart=/usr/bin/env ${THOTH_LLAMA_SERVER} --model ${THOTH_CODEX_GGUF} --mmproj ${THOTH_CODEX_MMPROJ} --spec-draft-model ${THOTH_CODEX_DRAFT} --spec-type draft-dflash2 --image-max-tokens 4096 --alias ${THOTH_CODEX_MODEL:-muse-glimmer-1.5-30b} --host 127.0.0.1 --port 18881 --ctx-size ${THOTH_CODEX_CONTEXT} --gpu-layers 99 --flash-attn on --parallel 1 --no-webui
 Restart=on-failure
 RestartSec=5
 UMask=0077

@@ -168,7 +168,7 @@ def execute_task(task_id: str, workdir: str, task: LocalTaskRequest,
         }, ensure_ascii=False)
         try:
             content = _run_agent(task_id, workdir, task, user_id)
-            model = "gpt-oss:20b+codex"
+            model = os.getenv("THOTH_REASON_MODEL", "local") + "+codex"
         except RuntimeError:
             model, content = local_completion([
                 {"role": "system", "content": "Produce the requested result in Markdown. "

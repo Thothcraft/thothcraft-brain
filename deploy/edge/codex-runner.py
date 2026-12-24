@@ -23,7 +23,7 @@ MAX_INTERACTIVE = 4
 MAX_MODEL_REQUEST = 1024 * 1024
 MAX_MODEL_EVENT = 256 * 1024
 REASONING_EFFORTS = ("none", "low", "medium", "high")
-MODEL = "gpt-oss:20b"
+MODEL = os.getenv("THOTH_CODEX_MODEL", "gpt-oss:20b")
 MODEL_TIMEOUT = int(os.getenv("THOTH_CODEX_MODEL_TIMEOUT_S", "900"))
 logger = logging.getLogger("edge-codex")
 

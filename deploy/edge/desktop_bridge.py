@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""Broker bridge: registers thoth-vnc's :5901 control API as a remote-desktop
+"""Broker bridge: registers a local screen-control API as a remote-desktop
 host on the edge brain, so `desktop` task steps get screen observations and
-mouse/keyboard input without another session."""
-import base64
+mouse/keyboard input without another session.
+
+The control API contract is platform-neutral: GET /frame.png and POST /input
+with ops move/button/click/scroll/key where "key" takes a native key code for
+the host platform (see platform_keys.py). On this machine that API is
+thoth-vnc's :5901 (mutter RemoteDesktop, X keysyms); a macOS host would expose
+CGKeyCode and a Windows host VK codes — the broker wire format is always evdev.
+"""
 import io
 import json
 import os
@@ -11,30 +17,18 @@ import time
 import urllib.request
 import urllib.error
 
+from platform_keys import table_for, buttons_for
+
 BRAIN = os.getenv("THOTH_BRAIN_API", "http://127.0.0.1:18000").rstrip("/")
 VNC = os.getenv("THOTH_VNC_API", "http://127.0.0.1:5901").rstrip("/")
 KEY = os.getenv("THOTH_EDGE_ACCESS_KEY", "")
 SCALE = int(os.getenv("THOTH_BRIDGE_SCALE", "1"))
 FPS = float(os.getenv("THOTH_BRIDGE_FPS", "2"))
+PLATFORM = os.getenv("THOTH_HOST_PLATFORM", "linux")
 
-# evdev (linux input-event) code -> X keysym, US layout + special keys.
-EVDEV_KEYSYM = {}
-for chars, start in [("1234567890-=", 2), ("qwertyuiop[]", 16),
-                     ("asdfghjkl;'`", 30), ("zxcvbnm,./", 44), ("\\", 43)]:
-    for code, ch in enumerate(chars, start):
-        EVDEV_KEYSYM[code] = ord(ch)
-EVDEV_KEYSYM.update({
-    1: 0xFF1B, 14: 0xFF08, 15: 0xFF09, 28: 0xFF0D, 29: 0xFFE3, 42: 0xFFE1,
-    54: 0xFFE2, 56: 0xFFE9, 57: 0x20, 58: 0xFFE5, 96: 0xFF8D, 97: 0xFFE4,
-    100: 0xFFEA, 102: 0xFF50, 103: 0xFF52, 104: 0xFF55, 105: 0xFF51,
-    106: 0xFF53, 107: 0xFF4F, 108: 0xFF54, 109: 0xFF56, 110: 0xFF63,
-    111: 0xFFFF, 125: 0xFFEB, 126: 0xFFEC, 127: 0xFF67,
-})
-for i in range(10):
-    EVDEV_KEYSYM[59 + i] = 0xFFBE + i  # F1-F10
-EVDEV_KEYSYM[87], EVDEV_KEYSYM[88] = 0xFFC8, 0xFFC9  # F11, F12
-
-EVDEV_BUTTON = {272: 1, 274: 2, 273: 3}  # left, middle, right -> X buttons
+# evdev wire codes -> native codes for this host's injector.
+EVDEV_KEYSYM = table_for(PLATFORM)
+EVDEV_BUTTON = buttons_for(PLATFORM)
 
 
 def req(method, url, token="", body=None, headers=None, timeout=10, binary=False):
