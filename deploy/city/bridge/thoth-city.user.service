@@ -1,0 +1,17 @@
+[Unit]
+Description=Thoth Living City - Bedrock Dedicated Server + local policy bridge
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/bedrock
+EnvironmentFile=%h/.config/thothcraft/city.env
+ExecStart=/usr/bin/python3 %h/Desktop/thothcraft/thothcraft-brain/deploy/city/bridge/edge_bridge.py --bds-dir %h/bedrock --extra-host 172.19.0.1 --console-fifo %h/.local/state/thothcraft/city-console --content-log %h/bedrock/worlds/TwoHorizonsLiving/ContentLog.txt
+Restart=on-failure
+RestartSec=20
+TimeoutStopSec=45
+MemoryMax=4G
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,46 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "City of Two Horizons \u2014 Living Civilization",
+    "description": "480\u00d7672 city; 92 citizen simulation, families, school, research, visitor memory, governor policy interface.",
+    "uuid": "64124fbc-88bb-4f27-bd19-9aa6ace8aee1",
+    "version": [
+      2,
+      0,
+      0
+    ],
+    "min_engine_version": [
+      1,
+      21,
+      90
+    ]
+  },
+  "modules": [
+    {
+      "type": "data",
+      "uuid": "b97a24cf-02cc-4097-87f9-bc54e91786fb",
+      "version": [
+        2,
+        0,
+        0
+      ]
+    },
+    {
+      "type": "script",
+      "language": "javascript",
+      "uuid": "1505e0b0-7036-4a56-acc0-02d834b30704",
+      "version": [
+        2,
+        0,
+        0
+      ],
+      "entry": "scripts/main.js"
+    }
+  ],
+  "dependencies": [
+    {
+      "module_name": "@minecraft/server",
+      "version": "2.0.0"
+    }
+  ]
+}

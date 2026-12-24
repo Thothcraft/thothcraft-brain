@@ -1,0 +1,10 @@
+execute if score Price tc_city matches 3 run setblock -3 -39 134 minecraft:redstone_block
+execute if score Price tc_city matches 2 run setblock -3 -39 134 minecraft:gold_block
+execute if score Price tc_city matches 1 run setblock -3 -39 134 minecraft:emerald_block
+execute if score Security tc_city matches ..34 run setblock 0 -39 134 minecraft:redstone_block
+execute if score Security tc_city matches 35..69 run setblock 0 -39 134 minecraft:gold_block
+execute if score Security tc_city matches 70.. run setblock 0 -39 134 minecraft:emerald_block
+execute if score Event tc_city matches 0 run setblock 3 -39 134 minecraft:lapis_block
+execute if score Event tc_city matches 1 run setblock 3 -39 134 minecraft:orange_wool
+execute if score Event tc_city matches 2 run setblock 3 -39 134 minecraft:gold_block
+execute if score Event tc_city matches 3 run setblock 3 -39 134 minecraft:redstone_block

@@ -1,0 +1,34 @@
+fill -176 -60 -96 -113 -59 -33 minecraft:sandstone
+fill -176 -58 -95 -116 -56 -93 minecraft:sandstone
+fill -176 -58 -89 -114 -56 -87 minecraft:sandstone
+fill -113 -58 -89 -113 -56 -87 minecraft:water
+fill -116 -58 -96 -113 -56 -96 minecraft:water
+fill -115 -58 -95 -113 -56 -93 minecraft:water
+fill -114 -58 -92 -113 -56 -90 minecraft:water
+fill -176 -58 -92 -115 -56 -90 minecraft:sandstone
+fill -176 -58 -96 -117 -56 -96 minecraft:sandstone
+fill -176 -58 -86 -113 -56 -33 minecraft:sandstone
+fill -176 -55 -88 -117 -55 -87 minecraft:sand
+fill -115 -55 -84 -113 -55 -84 minecraft:smooth_sandstone
+fill -114 -55 -89 -114 -55 -87 minecraft:sand
+fill -118 -55 -92 -116 -55 -92 minecraft:smooth_sandstone
+fill -118 -55 -95 -117 -55 -93 minecraft:smooth_sandstone
+fill -176 -55 -78 -113 -55 -33 minecraft:sand
+fill -113 -55 -86 -113 -55 -85 minecraft:sand
+fill -176 -55 -86 -116 -55 -84 minecraft:sand
+fill -117 -55 -91 -116 -55 -90 minecraft:smooth_sandstone
+fill -119 -55 -96 -118 -55 -96 minecraft:smooth_sandstone
+fill -176 -55 -95 -119 -55 -92 minecraft:sand
+fill -117 -55 -89 -115 -55 -89 minecraft:smooth_sandstone
+fill -113 -55 -81 -113 -55 -79 minecraft:smooth_sandstone
+setblock -117 -55 -96 minecraft:sand
+fill -176 -55 -83 -115 -55 -82 minecraft:sand
+fill -176 -55 -91 -118 -55 -89 minecraft:sand
+fill -176 -55 -81 -114 -55 -79 minecraft:sand
+fill -116 -55 -95 -116 -55 -93 minecraft:sand
+fill -115 -55 -92 -115 -55 -90 minecraft:sand
+fill -115 -55 -86 -114 -55 -85 minecraft:smooth_sandstone
+fill -116 -55 -88 -115 -55 -87 minecraft:smooth_sandstone
+fill -176 -55 -96 -120 -55 -96 minecraft:sand
+fill -114 -55 -83 -113 -55 -82 minecraft:smooth_sandstone
+setblock -139 -54 -74 minecraft:sandstone

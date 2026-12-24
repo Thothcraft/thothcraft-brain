@@ -1,0 +1,32 @@
+fill -176 -60 -416 -113 -56 -353 minecraft:sandstone
+fill -176 -55 -416 -113 -55 -353 minecraft:sand
+fill -157 -54 -405 -127 -54 -375 minecraft:cut_sandstone
+fill -147 -54 -365 -113 -54 -353 minecraft:cut_sandstone
+fill -156 -53 -404 -128 -53 -376 minecraft:sandstone
+fill -146 -53 -364 -113 -53 -353 minecraft:sandstone
+fill -145 -52 -363 -113 -52 -353 minecraft:sandstone
+fill -155 -52 -403 -129 -52 -377 minecraft:sandstone
+fill -154 -51 -402 -130 -51 -378 minecraft:sandstone
+fill -144 -51 -362 -113 -51 -353 minecraft:sandstone
+fill -153 -50 -401 -131 -50 -379 minecraft:sandstone
+fill -143 -50 -361 -113 -50 -353 minecraft:sandstone
+fill -152 -49 -400 -132 -49 -380 minecraft:sandstone
+fill -142 -49 -360 -113 -49 -353 minecraft:sandstone
+fill -151 -48 -399 -133 -48 -381 minecraft:sandstone
+fill -141 -48 -359 -113 -48 -353 minecraft:sandstone
+fill -150 -47 -398 -134 -47 -382 minecraft:sandstone
+fill -140 -47 -358 -113 -47 -353 minecraft:sandstone
+fill -149 -46 -397 -135 -46 -383 minecraft:cut_sandstone
+fill -139 -46 -357 -113 -46 -353 minecraft:cut_sandstone
+fill -138 -45 -356 -113 -45 -353 minecraft:sandstone
+fill -148 -45 -396 -136 -45 -384 minecraft:sandstone
+fill -137 -44 -355 -113 -44 -353 minecraft:sandstone
+fill -147 -44 -395 -137 -44 -385 minecraft:sandstone
+fill -146 -43 -394 -138 -43 -386 minecraft:sandstone
+fill -136 -43 -354 -113 -43 -353 minecraft:sandstone
+fill -145 -42 -393 -139 -42 -387 minecraft:sandstone
+fill -135 -42 -353 -113 -42 -353 minecraft:sandstone
+fill -144 -41 -392 -140 -41 -388 minecraft:sandstone
+fill -143 -40 -391 -141 -40 -389 minecraft:sandstone
+setblock -142 -39 -390 minecraft:sandstone
+setblock -142 -38 -390 minecraft:gold_block

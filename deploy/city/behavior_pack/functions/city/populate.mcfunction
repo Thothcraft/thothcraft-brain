@@ -1,0 +1,1 @@
+tellraw @s {"rawtext":[{"text":"The Living City script materializes citizens automatically around their institutions as you explore. The logical population continues to be simulated without avatars."}]}

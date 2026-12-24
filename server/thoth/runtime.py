@@ -33,6 +33,8 @@ class Runtime:
         self.scheduler.recover()
         self.tasks.recover()
         self.worker = asyncio.create_task(self.loop())
+        from . import city
+        self.city_watch = asyncio.create_task(city.watch(self.tasks))
         self.trigger("startup")
 
     def trigger(self, reason):
@@ -88,6 +90,8 @@ class Runtime:
         tasks = [*self.conversation.active.values(), *self.scheduler.jobs, *self.question_jobs]
         if self.worker:
             tasks.append(self.worker)
+        if getattr(self, "city_watch", None):
+            tasks.append(self.city_watch)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

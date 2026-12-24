@@ -117,6 +117,14 @@ TEMPLATES = {
                    "It must be a real, openable PDF file.",
                    "verify": {"exists": ["{path}"], "min_bytes": 400}}]},
 
+    "city.policy": {
+        "title": "City proposal: {title}", "summary": "A Living City government proposal awaiting the governor's decision.",
+        "params": {"proposal": "Proposal id", "title": "Proposal", "cost": "Treasury cost", "details": "Details"},
+        "steps": [{"id": "review", "kind": "approve", "title": "Approve '{title}'",
+                   "summary": "The city council proposes: {title} (cost {cost}). {details} Approve?"},
+                  {"id": "enact", "kind": "city.decision", "title": "Send decision to the city", "needs": ["review"],
+                   "proposal": "{proposal}", "decision": "approve"}]},
+
     "file.transfer": {
         "title": "Transfer a file", "summary": "Agent copies a file between this machine and another device over ssh/scp.",
         "params": {"src": "Source path or user@host:path", "dst": "Destination path",
@@ -472,6 +480,12 @@ class Engine:
             else:
                 self._set_step(task_id, target["id"], status="failed", ask="", output="Rejected: " + text[:2000])
                 self._set_task(task_id, status="cancelled", error="Rejected by owner at " + target["title"])
+                if task["template"] == "city.policy":
+                    from . import city
+                    try:
+                        city.decide(task["params"].get("proposal", ""), "reject")
+                    except Exception as exc:
+                        self._set_task(task_id, error=f"Rejected; city bridge unreachable ({type(exc).__name__})")
             if self.task(task_id, False)["status"] != "cancelled":
                 self._set_task(task_id, status="running")
             self.start(task_id)
@@ -701,6 +715,16 @@ class Engine:
         if remote.get("md5Checksum") != local:
             return {"status": "failed", "output": f"Checksum mismatch: local {local}, Drive {remote.get('md5Checksum')}"}
         return {"status": "done", "output": json.dumps(remote), "verified": f"md5 matches on Drive: {remote.get('webViewLink')}"}
+
+    def _city_decision(self, spec, host):
+        from . import city
+        pid, decision = spec["proposal"], spec.get("decision", "approve")
+        verdict = city.enact(pid, decision)
+        if not verdict:
+            return {"status": "failed", "output": f"{pid}: the city never confirmed the {decision}"}
+        if not verdict.get("ok"):
+            return {"status": "failed", "output": f"The city refused {pid}: {verdict.get('reason', 'no reason given')}"}
+        return {"status": "done", "output": json.dumps(verdict), "verified": f"City enacted {pid} ({decision})"}
 
     def _drive_download(self, spec, host):
         drive = google.Drive(self.rt.store)

@@ -127,7 +127,7 @@ async def run(owner, goal, progress, *, planner=None, source=None, limit=30, set
     if not goal.strip() or len(goal) > 4000:
         raise ValueError("Specify a bounded GUI task")
     history, authority = [], None
-    deadline = time.monotonic() + 300
+    deadline = time.monotonic() + float(os.getenv("THOTH_DESKTOP_BUDGET_S", "900"))
     try:
         for index in range(limit):
             if time.monotonic() >= deadline:
@@ -141,6 +141,11 @@ async def run(owner, goal, progress, *, planner=None, source=None, limit=30, set
                 action = await asyncio.wait_for(planner(goal, history, screen),
                                                 timeout=min(float(os.getenv("THOTH_VISION_TIMEOUT_S", "120")) + 30,
                                                             max(.1, deadline - time.monotonic())))
+            except asyncio.TimeoutError:
+                if time.monotonic() >= deadline:
+                    break
+                history.append("Vision model timed out; observe again")
+                continue
             except (ValidationError, ValueError) as exc:
                 history.append(f"Invalid action JSON ({str(exc).splitlines()[0][:120]}); follow the field rules")
                 continue

@@ -1,0 +1,45 @@
+fill 16 -60 224 79 -56 255 minecraft:sandstone
+fill 16 -55 232 79 -55 255 minecraft:sand
+fill 16 -55 224 79 -55 224 minecraft:sand
+fill 16 -55 225 79 -55 231 minecraft:smooth_sandstone
+fill 38 -54 225 58 -54 245 minecraft:polished_blackstone_bricks
+setblock 71 -54 249 minecraft:sandstone
+fill 16 -54 233 16 -53 239 minecraft:smooth_sandstone
+fill 16 -54 224 16 -53 230 minecraft:smooth_sandstone
+fill 16 -54 242 16 -53 248 minecraft:smooth_sandstone
+fill 39 -53 226 57 -53 244 minecraft:polished_blackstone_bricks
+fill 40 -52 227 56 -52 243 minecraft:polished_blackstone_bricks
+fill 40 -51 227 56 -51 243 minecraft:chiseled_sandstone
+fill 41 -50 228 55 -50 242 minecraft:cut_sandstone
+fill 40 -49 227 56 -49 243 minecraft:chiseled_sandstone
+fill 53 -48 242 55 -43 242 minecraft:cut_sandstone
+fill 41 -48 228 55 -43 241 minecraft:cut_sandstone
+fill 44 -48 242 52 -43 242 minecraft:polished_blackstone
+fill 41 -48 242 43 -43 242 minecraft:cut_sandstone
+fill 40 -42 227 56 -42 243 minecraft:chiseled_sandstone
+fill 41 -41 228 55 -41 242 minecraft:cut_sandstone
+fill 40 -40 227 56 -40 243 minecraft:chiseled_sandstone
+fill 39 -39 226 57 -39 244 minecraft:polished_blackstone_bricks
+fill 40 -38 227 56 -38 243 minecraft:polished_blackstone_bricks
+fill 41 -37 228 55 -37 242 minecraft:polished_blackstone_bricks
+fill 47 -35 227 49 -33 229 minecraft:polished_blackstone
+fill 44 -36 230 52 -32 238 minecraft:polished_blackstone
+fill 50 -36 239 52 -29 240 minecraft:polished_blackstone
+fill 44 -36 239 46 -29 240 minecraft:polished_blackstone
+fill 44 -31 236 52 -29 238 minecraft:polished_blackstone
+fill 45 -31 232 51 -29 235 minecraft:polished_blackstone
+fill 45 -28 232 51 -26 238 minecraft:polished_blackstone
+fill 45 -25 233 51 -25 239 minecraft:gold_block
+fill 45 -25 232 51 -25 232 minecraft:polished_blackstone
+fill 46 -24 234 50 -23 238 minecraft:polished_blackstone
+fill 46 -22 234 50 -21 242 minecraft:polished_blackstone
+fill 47 -21 243 49 -20 243 minecraft:obsidian
+setblock 46 -20 239 minecraft:gold_block
+fill 46 -20 240 50 -20 242 minecraft:polished_blackstone
+setblock 50 -20 239 minecraft:gold_block
+fill 47 -20 239 49 -20 239 minecraft:polished_blackstone
+fill 46 -20 234 50 -19 238 minecraft:polished_blackstone
+fill 50 -18 234 50 -14 236 minecraft:polished_blackstone
+fill 46 -18 234 46 -14 236 minecraft:polished_blackstone
+fill 46 -13 235 46 -12 235 minecraft:polished_blackstone
+fill 50 -13 235 50 -12 235 minecraft:polished_blackstone

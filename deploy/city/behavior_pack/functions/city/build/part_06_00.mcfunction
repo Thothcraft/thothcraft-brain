@@ -1,0 +1,22 @@
+fill 144 -60 -416 207 -56 -353 minecraft:sandstone
+fill 144 -55 -416 207 -55 -353 minecraft:sand
+setblock 191 -54 -368 minecraft:sandstone
+fill 144 -54 -365 147 -54 -353 minecraft:cut_sandstone
+fill 144 -54 -405 157 -54 -375 minecraft:cut_sandstone
+fill 165 -54 -392 165 -53 -392 minecraft:cactus
+fill 144 -53 -364 146 -53 -353 minecraft:sandstone
+fill 144 -53 -404 156 -53 -376 minecraft:sandstone
+fill 144 -52 -363 145 -52 -353 minecraft:sandstone
+fill 144 -52 -403 155 -52 -377 minecraft:sandstone
+fill 144 -51 -362 144 -51 -353 minecraft:sandstone
+fill 144 -51 -402 154 -51 -378 minecraft:sandstone
+fill 144 -50 -401 153 -50 -379 minecraft:sandstone
+fill 144 -49 -400 152 -49 -380 minecraft:sandstone
+fill 144 -48 -399 151 -48 -381 minecraft:sandstone
+fill 144 -47 -398 150 -47 -382 minecraft:sandstone
+fill 144 -46 -397 149 -46 -383 minecraft:cut_sandstone
+fill 144 -45 -396 148 -45 -384 minecraft:sandstone
+fill 144 -44 -395 147 -44 -385 minecraft:sandstone
+fill 144 -43 -394 146 -43 -386 minecraft:sandstone
+fill 144 -42 -393 145 -42 -387 minecraft:sandstone
+fill 144 -41 -392 144 -41 -388 minecraft:sandstone

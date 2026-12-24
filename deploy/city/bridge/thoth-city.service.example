@@ -1,0 +1,16 @@
+[Unit]
+Description=Thothcraft Living City and Bedrock server
+After=network.target
+
+[Service]
+Type=simple
+User=thoth
+WorkingDirectory=/opt/thoth-city
+EnvironmentFile=/etc/thoth-city.env
+ExecStart=/usr/bin/python3 /opt/thoth-city/bridge/edge_bridge.py --bds-dir /opt/bedrock
+Restart=on-failure
+TimeoutStopSec=45
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
