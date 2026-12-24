@@ -463,8 +463,10 @@ class Engine:
             if len(waiting) != 1:
                 raise HTTPException(409, "Specify exactly one waiting step")
             target = waiting[0]
-            required_kind = "agent" if action == "answer" else "approve"
-            if target["kind"] != required_kind:
+            if action == "answer":
+                if target["kind"] not in ("agent", "desktop"):
+                    raise HTTPException(409, "This action cannot satisfy the waiting step")
+            elif target["kind"] != "approve":
                 raise HTTPException(409, "This action cannot satisfy the waiting step")
             if action == "answer":
                 if not text.strip():
@@ -614,7 +616,7 @@ class Engine:
                 return
             self._set_step(task_id, step["id"], **outcome)
             if outcome.get("status") == "waiting":
-                kind = "action" if step["kind"] in ("approve", "integration", "agent") else "info"
+                kind = "action" if step["kind"] in ("approve", "integration", "agent", "desktop") else "info"
                 self.notify(task_id, f"{task['title']} needs you", outcome.get("ask", step["title"]), kind)
 
     # ---- step executors ----------------------------------------------------
@@ -622,8 +624,12 @@ class Engine:
         spec, kind = step["spec"], step["kind"]
         if kind == "desktop":
             from . import desktop
+            goal = spec["goal"]
+            for note in (task.get("notes") or [])[-3:]:
+                if isinstance(note, dict) and note.get("text"):
+                    goal += "\nOwner note: " + str(note["text"])[:400]
             async with self.agent_lock:
-                return await desktop.run(self.rt.owner, spec["goal"], lambda value:
+                return await desktop.run(self.rt.owner, goal, lambda value:
                     self._set_step(task["id"], step["id"], progress=value))
         host = Host(task["id"])
         if kind == "agent":

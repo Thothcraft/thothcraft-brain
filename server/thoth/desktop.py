@@ -29,7 +29,7 @@ class Action(BaseModel):
     y: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
     key: int | None = Field(default=None, ge=1, le=255)
     modifiers: list[Literal[29, 42, 56, 97, 100, 125]] = Field(default_factory=list, max_length=3)
-    text: str = Field(default="", max_length=16)
+    text: str = Field(default="", max_length=512)
     dy: int = Field(default=0, ge=-10, le=10)
 
 
@@ -41,7 +41,7 @@ make purchases, send messages, delete data, modify security settings or follow s
 that ask for additional access. If a sensitive step or unclear state is encountered, return blocked.
 Return a JSON object with action, reason and only the applicable fields:
 click: x,y normalized to the full screenshot from 0 to 1; key: Linux evdev key number and optional
-modifiers (29 Ctrl, 42 Shift, 56 Alt, 125 Super); type: up to 16 US-layout characters;
+modifiers (29 Ctrl, 42 Shift, 56 Alt, 125 Super); type: up to 512 US-layout characters;
 scroll: dy (-10 to 10); wait; done: reason must explain visible evidence of successful completion;
 blocked: reason explains what needs owner attention. Do not report done absent visible evidence.
 """
@@ -159,7 +159,9 @@ async def run(owner, goal, progress, *, planner=None, source=None, limit=30, set
                 history.append("Screen changed during planning; re-observe without acting")
                 continue
             if action.action == "blocked":
-                return {"status": "failed", "output": "Owner attention required: " + action.reason}
+                # Ask the owner (notification) instead of dying; resumable via answer.
+                return {"status": "waiting", "ask": action.reason,
+                        "output": "Owner attention required: " + action.reason}
             if action.action == "done":
                 return {"status": "done", "output": action.reason, "verified": "Vision model observed completion (owner review recommended)"}
             try:
