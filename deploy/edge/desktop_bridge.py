@@ -22,7 +22,7 @@ from platform_keys import table_for, buttons_for
 BRAIN = os.getenv("THOTH_BRAIN_API", "http://127.0.0.1:18000").rstrip("/")
 VNC = os.getenv("THOTH_VNC_API", "http://127.0.0.1:5901").rstrip("/")
 KEY = os.getenv("THOTH_EDGE_ACCESS_KEY", "")
-SCALE = int(os.getenv("THOTH_BRIDGE_SCALE", "1"))
+SCALE = float(os.getenv("THOTH_BRIDGE_SCALE", "1"))
 FPS = float(os.getenv("THOTH_BRIDGE_FPS", "2"))
 PLATFORM = os.getenv("THOTH_HOST_PLATFORM", "linux")
 
@@ -88,8 +88,11 @@ def screen_size():
 
 def jpeg_frame():
     from PIL import Image
-    png = req("GET", VNC + f"/frame.png?scale={SCALE}", binary=True, timeout=15)
+    png = req("GET", VNC + "/frame.png", binary=True, timeout=15)
     img = Image.open(io.BytesIO(png)).convert("RGB")
+    if SCALE != 1:
+        img = img.resize((int(img.width / SCALE), int(img.height / SCALE)),
+                         Image.LANCZOS)
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=70)
     return buf.getvalue()
