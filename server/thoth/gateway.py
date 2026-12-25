@@ -158,10 +158,27 @@ async def audio(ws: WebSocket):
 
 
 @router.post("/voice/transcribe")
-async def transcript(request: Request, rt=chat):
+async def transcript(request: Request, rt=chat, user=Depends(get_current_user)):
     from server.edge import bounded_body
+    from server.v1 import edge_timeline as timeline
+    event_id = request.headers.get("X-Thoth-Timeline-Speech")
+    if event_id is not None:
+        timeline.require_owner(user, "timeline:write")
+        try:
+            event_id = str(uuid.UUID(event_id))
+        except ValueError:
+            raise HTTPException(422, "Invalid speech event ID") from None
     raw = await bounded_body(request, 4_000_000)
-    return {"text": await asyncio.to_thread(voice.transcribe, raw)}
+    received = timeline.clock()
+    text = await asyncio.to_thread(voice.transcribe, raw)
+    if event_id and text.strip():
+        event = timeline.Observation(id="speech:" + event_id, ts=received, device="Mobile recording",
+                                     kind="audio", label="Speech transcript", detail=text.strip()[:2000])
+        def save(owner):
+            with timeline.SessionLocal.begin() as db:
+                timeline.record(db, owner, [event])
+        await asyncio.to_thread(save, user.userId)
+    return {"text": text}
 
 
 class Speak(BaseModel):

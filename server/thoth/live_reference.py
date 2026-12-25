@@ -19,7 +19,7 @@ def recent(owner, text):
     from server.v1.edge_timeline import SessionLocal, observations, bucket, clock, MINUTE
     end = bucket(clock()) + MINUTE
     with SessionLocal() as db:
-        events = observations(db, owner, end - 60 * MINUTE, end, 1200)
+        events = observations(db, owner, end - 60 * MINUTE, end, 1200, live=True)
     kinds = set()
     if re.search(r'\b(watch|activity)\b',text,re.I):
         kinds.add('activity')

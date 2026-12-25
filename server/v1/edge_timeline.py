@@ -299,7 +299,7 @@ def _timeline_limit(minutes):
     return max(5000, min(minutes, 1440) * 8)
 
 
-def observations(db, user_id, start, end, limit):
+def observations(db, user_id, start, end, limit, *, live=False):
     from .radar_timeline import project
     rows = db.scalars(select(ObservationRow.body).where(
         ObservationRow.user_id == user_id,
@@ -307,7 +307,7 @@ def observations(db, user_id, start, end, limit):
         ObservationRow.minute < end,
     ).order_by(ObservationRow.minute.desc(), ObservationRow.device, ObservationRow.event_id)
       .limit(_read_limit(limit))).all()
-    return project(rows)[:limit]
+    return project(rows, as_of=clock().timestamp(), live=live)[:limit]
 
 
 @router.get("")

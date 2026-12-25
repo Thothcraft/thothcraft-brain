@@ -114,3 +114,42 @@ def test_full_day_keeps_coverage_and_reports_both_limits(monkeypatch):
     assert capped["truncated"]
     assert sum(m["observation_count"] for m in capped["minutes"]) == 11520
     assert et._timeline_limit(60) == 5000
+
+
+def test_closed_radar_minutes_weight_time_but_live_status_uses_latest():
+    from datetime import datetime
+    from server.v1.radar_timeline import project
+    def prediction(second, value):
+        return dict(id=f'node:{second}',ts=f'2026-12-25T08:10:{second:02d}Z',device='Room1',
+                    kind='occupancy',label=value,detail=json.dumps(dict(
+                        model='presence-rf-radar@3',stabilized=True,label=value)))
+    rows = [prediction(12,'empty'),prediction(13,'occupied'),prediction(16,'empty'),
+            prediction(19,'occupied'),prediction(49,'empty'),prediction(50,'occupied'),prediction(54,'empty')]
+    end = datetime.fromisoformat('2026-12-25T08:11:00Z').timestamp()
+    snapshot = json.dumps(rows)
+    assert project(rows,as_of=end-1) == [rows[-1]]
+    assert project(rows[::-1],as_of=end) == [rows[-2]]
+    assert project(rows,as_of=end,live=True) == [rows[-1]]
+    assert json.dumps(rows) == snapshot
+    # A transient positive late in an otherwise empty minute is not an arrival.
+    assert project([prediction(1,'empty'),prediction(58,'occupied')],as_of=end)[0]['label']=='empty'
+    # Ties prefer the new reading. No state is invented before the first sample.
+    assert project([prediction(40,'occupied'),prediction(50,'empty')],as_of=end)[0]['label']=='empty'
+
+
+def test_minute_start_uses_fresh_transition_not_previous_minute_summary():
+    from datetime import datetime
+    from server.v1.radar_timeline import project
+
+    def row(time, label):
+        return dict(id='node:'+time, ts=f'2026-12-25T08:{time}Z', device='Room1',
+                    kind='occupancy', label=label, detail=json.dumps(dict(
+                        model='presence-rf-radar@3', stabilized=True, label=label)))
+
+    end = datetime.fromisoformat('2026-12-25T08:18:00Z').timestamp()
+    prior = [row('16:01','empty'), row('16:48','occupied')]
+    current = [row('17:08','occupied'), row('17:12','empty'), row('17:13','occupied'),
+               row('17:15','empty'), row('17:41','occupied')]
+    assert project(prior + current, as_of=end) == [current[-1], prior[0]]
+    assert project([row('15:48','occupied')] + current, as_of=end)[0] == current[-2]
+    assert project(prior + current, as_of=end, live=True) == [current[-1], prior[-1]]

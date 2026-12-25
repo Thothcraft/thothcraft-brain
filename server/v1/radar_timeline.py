@@ -6,7 +6,8 @@ import math
 from statistics import median
 
 
-def project(rows):
+def project(rows, *, as_of=None, live=False):
+    now = datetime.now().timestamp() if as_of is None else as_of
     out = []
     rooms = defaultdict(list)
     rows = list(rows)
@@ -30,15 +31,39 @@ def project(rows):
         elif event.get("device") not in radar_devices or (event.get("kind") != "occupancy" and event.get("label") != "location.geo.v1"):
             out.append(event)
     for stream in rooms.values():
-        out.extend(_room(sorted(stream, key=lambda row: row[0])))
+        out.extend(_room(sorted(stream, key=lambda row: row[0]), now, live))
     return sorted(out, key=lambda event: event["ts"], reverse=True)
 
 
-def _room(stream):
+def _representative(samples, minute, now, live, previous=None):
+    """Use time, not packet count, for a closed minute with multiple transitions.
+
+    A fresh heartbeat can cover the seconds before the first transition.
+    Never synthesize a reading or carry a state across a missing heartbeat.
+    """
+    end = (minute + 1) * 60
+    if live or end > now or len(samples) == 1:
+        return samples[-1]
+    duration = defaultdict(float)
+    for index, (stamp, _, detail) in enumerate(samples):
+        stop = samples[index+1][0] if index + 1 < len(samples) else end
+        duration[detail.get("label")] += stop - stamp
+    if len(duration) == 1:
+        return samples[-1]
+    if previous and 0 < samples[0][0] - previous[0] <= 65:
+        label = previous[2].get("label")
+        if label in duration:
+            duration[label] += samples[0][0] - minute * 60
+    # Ties resolve to the most recent real observation. Always retain its
+    # original timestamp, model output, confidence and event identity.
+    return max(reversed(samples), key=lambda sample: duration[sample[2].get("label")])
+
+
+def _room(stream, now, live):
     # Older nodes transmit only label changes and a 60 s heartbeat. The
     # short-gap time approximation below is never applied to raw model data.
     states = [x for x in stream if x[1]["kind"] == "occupancy"]
-    by_minute, zones = {}, defaultdict(list)
+    by_minute, zones = defaultdict(list), defaultdict(list)
     for i, (ts, row, detail) in enumerate(states):
         if detail.get("label") == "empty" and 0 < i < len(states) - 1:
             prev, nxt = states[i-1], states[i+1]
@@ -46,14 +71,15 @@ def _room(stream):
                     and 0 < ts-prev[0] <= 65 and 0 < nxt[0]-ts < 1.95
                     and not detail.get("stabilized")):
                 continue
-        by_minute[int(ts//60)] = (ts, row, detail)
+        by_minute[int(ts//60)].append((ts, row, detail))
     for ts, row, detail in stream:
         if row["kind"] == "location":
             zones[int(ts//60)].append((ts, row, detail))
-    last = None
+    last = previous = None
     for minute in sorted(set(by_minute) | set(zones)):
         if minute in by_minute:
-            last = by_minute[minute]
+            last = _representative(by_minute[minute], minute, now, live, previous)
+            previous = by_minute[minute][-1]
             yield last[1]
         if not zones.get(minute) or (last and last[2].get("label") != "occupied"):
             continue

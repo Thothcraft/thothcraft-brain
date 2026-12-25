@@ -508,3 +508,39 @@ async def test_voice_status_is_answered_from_current_reading(tmp_path):
     reply = await asyncio.wait_for(rt.conversation.wait(turn.turn_id), 2)
     assert 'Room empty' in reply and '07:14:00' in reply
     await rt.close()
+
+
+@pytest.mark.asyncio
+async def test_recording_only_persists_text_on_owner_opt_in(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from server import edge
+    from server.v1 import edge_timeline, app_compat
+    from server.thoth import voice
+    async def read(*args):
+        return b'example-audio'
+    monkeypatch.setattr(edge,'bounded_body', read)
+    monkeypatch.setattr(app_compat,'_local_owner',lambda u:u.userId==37)
+    monkeypatch.setattr(voice,'transcribe',lambda data:'Test words')
+    saved=[]
+    monkeypatch.setattr(edge_timeline,'SessionLocal',SimpleNamespace(begin=lambda:nullcontext(None)))
+    monkeypatch.setattr(edge_timeline,'record',lambda db,owner,rows:saved.append((owner,rows[0])))
+    user=SimpleNamespace(userId=37,auth_scopes=['timeline:write'])
+    req=SimpleNamespace(headers={})
+    assert await gateway.transcript(req,None,user)=={'text':'Test words'}
+    assert not saved
+    req.headers['X-Thoth-Timeline-Speech']='invalid'
+    with pytest.raises(HTTPException) as err:
+        await gateway.transcript(req,None,user)
+    assert err.value.status_code == 422
+    req.headers['X-Thoth-Timeline-Speech']='dafd48b6-32c5-405c-98d8-3f7dc4480fc9'
+    for other in (SimpleNamespace(userId=37,scopes=[]),SimpleNamespace(userId=38)):
+        with pytest.raises(HTTPException):
+            await gateway.transcript(req,None,other)
+    assert not saved
+    await gateway.transcript(req,None,user)
+    assert saved[0][0]==37 and saved[0][1].detail=='Test words'
+    assert saved[0][1].kind=='audio' and saved[0][1].id.startswith('speech:')
+    monkeypatch.setattr(voice,'transcribe',lambda data:' ')
+    await gateway.transcript(req,None,user)
+    assert len(saved)==1
