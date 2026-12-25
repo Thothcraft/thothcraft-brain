@@ -94,7 +94,7 @@ class Session:
             turn = Turn(text=text, turn_id=self.turn_id, source=self.source)
             from .live_reference import reference
             live = await reference(self.rt, text, self) if self.source != "minecraft" else {}
-            self.rt.conversation.submit(turn, evidence=live)
+            self.rt.conversation.submit(turn, evidence=live, spoken=True)
             phrase = ""
             async for event in self.rt.events.stream(0, self.turn_id):
                 if not event:
@@ -132,7 +132,7 @@ class Session:
                     self.turn_id = uuid.uuid4().hex
                 self.buffer.extend(data)
                 if len(self.buffer) >= self.next_partial and (not self.partial or self.partial.done()):
-                    self.next_partial = len(self.buffer) + 64000
+                    self.next_partial = len(self.buffer) + 160000
                     self.partial = asyncio.create_task(self.preview(bytes(self.buffer[-160000:])))
                 continue
             if not frame.get("text") or len(frame["text"]) > 2048:

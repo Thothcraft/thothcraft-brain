@@ -479,3 +479,32 @@ def test_voice_evidence_is_limited_to_ticket_scopes(tmp_path):
     assert not live_reference.allows(session, 'timeline:read')
     assert not live_reference.allows(voice.Session(None, rt, 'mobile'),'timeline:read')
     rt.store.db.close()
+
+
+def test_synthesized_wave_size_is_actual_pcm(monkeypatch):
+    from server import local_media
+    import wave, io
+    from types import SimpleNamespace
+    raw = io.BytesIO()
+    with wave.open(raw, 'wb') as w:
+        w.setparams((1, 2, 22050, 0, 'NONE', ''))
+        w.writeframes(b'\1\0'*320)
+    data = bytearray(raw.getvalue())
+    data[4:8] = data[40:44] = (0x7ffff000).to_bytes(4,'little')
+    monkeypatch.setattr(local_media.subprocess, 'run', lambda *a,**k: SimpleNamespace(stdout=bytes(data)))
+    fixed = local_media.synthesize('test')
+    assert int.from_bytes(fixed[4:8],'little') == len(fixed)-8
+    with wave.open(io.BytesIO(fixed)) as w:
+        assert w.getnframes() == 320 and w.readframes(321) == b'\1\0'*320
+
+
+@pytest.mark.asyncio
+async def test_voice_status_is_answered_from_current_reading(tmp_path):
+    from server.thoth.conversation import Turn
+    rt = Runtime(37, tmp_path)
+    turn = Turn(turn_id='voice-status',text='What is the latest room occupancy? Is the room empty or occupied?')
+    live = {'timeline':{'latest_in_last_hour':{'occupancy':{'time':'2026-12-25T07:14:00Z','label':'Room empty'}}}}
+    rt.conversation.submit(turn,evidence=live,spoken=True)
+    reply = await asyncio.wait_for(rt.conversation.wait(turn.turn_id), 2)
+    assert 'Room empty' in reply and '07:14:00' in reply
+    await rt.close()

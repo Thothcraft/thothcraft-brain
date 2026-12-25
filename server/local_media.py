@@ -4,6 +4,7 @@ import io
 import os
 import subprocess
 import threading
+import wave
 from functools import lru_cache
 from pathlib import Path
 
@@ -58,7 +59,20 @@ def synthesize(text: str, *, voice: str = 'en') -> bytes:
         )
     except (OSError, subprocess.SubprocessError):
         raise HTTPException(503, "Local speech synthesis is unavailable") from None
-    return result.stdout
+    # espeak-ng streams a placeholder length to stdout. Reframe the actual
+    # PCM so clients can seek, play, and end each phrase at the right time.
+    try:
+        with wave.open(io.BytesIO(result.stdout), "rb") as source:
+            pcm = source.readframes(len(result.stdout))
+            if not pcm:
+                raise wave.Error("empty synthesis")
+            out = io.BytesIO()
+            with wave.open(out, "wb") as dest:
+                dest.setparams(source.getparams())
+                dest.writeframes(pcm)
+        return out.getvalue()
+    except (EOFError, wave.Error, ValueError):
+        raise HTTPException(503, "Invalid local speech audio") from None
 
 
 def synthesize_mp3(text: str) -> bytes:

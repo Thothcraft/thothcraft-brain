@@ -51,7 +51,7 @@ class Conversation:
             db.execute("ROLLBACK")
             raise
 
-    def submit(self, turn, *, evidence=None):
+    def submit(self, turn, *, evidence=None, spoken=False):
         store, events = self.runtime.store, self.runtime.events
         key = turn.turn_id
         if len(turn.model_dump_json()) > 64000:
@@ -75,12 +75,12 @@ class Conversation:
         except BaseException:
             store.db.execute("ROLLBACK")
             raise
-        task = asyncio.create_task(self._answer(turn, evidence))
+        task = asyncio.create_task(self._answer(turn, evidence, spoken))
         self.active[key] = task
         task.add_done_callback(lambda _: self.active.pop(key, None))
         return dict(turn_id=key, source=turn.source, thread_id="main", status="queued", seq=seq, duplicate=False)
 
-    async def _answer(self, turn, live=None):
+    async def _answer(self, turn, live=None, spoken=False):
         rt, key = self.runtime, turn.turn_id
         try:
             async with self.lock:
@@ -91,6 +91,13 @@ class Conversation:
                     rt.events.emit("turn.reasoning", key, turn.source)
                     reasoned = await rt.reason_for(turn)
                 persona = rt.store.persona()
+                if spoken and live and persona.memory_read and turn.include_context:
+                    from .live_reference import QUESTION, status_reply
+                    direct = status_reply(turn.text, live) if QUESTION.match(turn.text) else None
+                    if direct:
+                        rt.events.emit("turn.delta", key, turn.source, text=direct)
+                        self._finish(key, turn.source, "done", direct)
+                        return
                 messages = [{"role": "system", "content": persona.prompt()}]
                 if turn.include_context and not live:
                     evidence = {"working_context": (reasoned or rt.store.context()).model_dump() if persona.memory_read else {}, "selected": turn.context}

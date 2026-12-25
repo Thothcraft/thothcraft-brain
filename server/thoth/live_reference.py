@@ -65,6 +65,7 @@ def status_reply(question, evidence):
         return None
     if not re.search(r"\b(latest|most recent|now|currently|current)\b",question,re.I):
         return None
+    question = re.sub(r"\b(?:empty or occupied|occupied or empty)\b", "occupied", question, flags=re.I)
     if re.search(r"\b(why|where|zone|location|compare|history|since|before|yesterday|explain|how|and|or)\b",question,re.I):
         return None
     room = re.search(r"\b(room1?|occupancy|occupied)\b",question,re.I)
