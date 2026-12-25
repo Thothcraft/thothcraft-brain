@@ -25,7 +25,7 @@ MAX_INTERACTIVE = 4
 MAX_MODEL_REQUEST = 1024 * 1024
 MAX_MODEL_EVENT = 256 * 1024
 REASONING_EFFORTS = ("none", "low", "medium", "high")
-MODEL = os.getenv("THOTH_CODEX_MODEL", "gpt-oss:20b")
+MODEL = os.getenv("THOTH_CODEX_MODEL", "qwen3.5:4b")
 MODEL_TIMEOUT = int(os.getenv("THOTH_CODEX_MODEL_TIMEOUT_S", "900"))
 logger = logging.getLogger("edge-codex")
 
@@ -47,7 +47,7 @@ def local_endpoint(variable, default):
 
 class Runner:
     def __init__(self):
-        self.native = local_endpoint("THOTH_CODEX_NATIVE_URL", "http://127.0.0.1:18881/v1")
+        self.native = local_endpoint("THOTH_CODEX_NATIVE_URL", "")
         self.ollama = local_endpoint("THOTH_CODEX_OLLAMA_URL", "http://127.0.0.1:11434/v1")
         self.backends = tuple(filter(None, (self.native, self.ollama)))
         self.fallback_min_available_mb = int(
@@ -276,7 +276,7 @@ class Runner:
             if message.get("method") == "item/completed":
                 item = params.get("item", {})
                 it = item.get("type")
-                logger.warning("item: %s %s", it, str(item)[:160])
+                logger.debug("event type: %s", it)
                 if it == "commandExecution":
                     self.last_activity = "running: " + str(
                         item.get("command") or "")[:80]

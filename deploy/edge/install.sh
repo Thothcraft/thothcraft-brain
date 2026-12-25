@@ -3,9 +3,7 @@
 #
 # The host is assumed to be a networked desktop: it needs internet access for
 # sign-in/OAuth, and it serves the Brain API to users on the local network.
-# No BLE commissioning of the host itself is required — but the Brainlink
-# daemon is installed so sense nodes (room nodes) and wearables (watch,
-# necklace) are autodiscovered and connectable from phone/desktop apps.
+# Bluetooth peripherals belong to enrolled apps. The Brain runs no BLE host.
 #
 # Usage:
 #   curl -fsSL <raw-url>/deploy/edge/install.sh | bash        # fresh machine
@@ -54,18 +52,9 @@ have docker || die "docker not found — install Docker Engine: https://docs.doc
 docker compose version >/dev/null 2>&1 || die "docker compose plugin missing"
 docker ps >/dev/null 2>&1 || die "docker daemon unreachable for $USER — add yourself to the docker group: sudo usermod -aG docker $USER (then log out/in)"
 have git || die "git not found"
-have uv || {
-  info "uv not found — installing (used to run brainlink)"
-  curl -fsSL https://astral.sh/uv/install.sh | sh
-  export PATH="$HOME/.local/bin:$PATH"
-  have uv || die "uv install failed"
-}
-systemctl --version >/dev/null 2>&1 || die "systemd required for the brainlink service"
-systemctl --user status >/dev/null 2>&1 || warn "no systemd user session — brainlink will only run while you are logged in"
-
 # --- 2. repo ----------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
-if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/compose.yaml" ] && [ -f "$SCRIPT_DIR/brainlink.py" ]; then
+if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/compose.yaml" ]; then
   EDGE_DIR="$SCRIPT_DIR"
   BRAIN_REPO="$(cd "$EDGE_DIR/../.." && pwd)"
   info "Running in place: $BRAIN_REPO"
@@ -94,6 +83,7 @@ else
   info "Generating $ENV_FILE (random secrets)"
   {
     echo "THOTH_DB_PASSWORD=$(rand32)"
+    echo "THOTH_EDGE_ACCESS_KEY=$(rand32)"
     echo "THOTH_SIGNING_KEY=$(rand32)"
     echo "THOTH_TIMELINE_INGEST_KEY=$(rand32)"
     echo "FIREBASE_PROJECT_ID=thothcraft"
@@ -103,10 +93,11 @@ else
     echo "THOTH_MODELS_DIR=./models"
     echo "THOTH_GGUF=assistant.gguf"
     echo "THOTH_LLM_CONTEXT=8192"
-    echo "THOTH_CHAT_URL=http://127.0.0.1:18883/v1"
-    echo "THOTH_CHAT_MODEL=thoth-chat"
-    echo "THOTH_REASON_URL=http://host.docker.internal:18881/v1"
-    echo "THOTH_REASON_MODEL=gpt-oss:20b"
+    echo "THOTH_CHAT_URL=http://host.docker.internal:11434/v1"
+    echo "THOTH_CHAT_MODEL=qwen3.5:4b"
+    echo "THOTH_REASON_URL=http://host.docker.internal:11434/v1"
+    echo "THOTH_REASON_MODEL=qwen3.5:4b"
+    echo "THOTH_VISION_MODEL=qwen3.5:35b"
   } > "$ENV_FILE"
   chmod 600 "$ENV_FILE"
 fi
@@ -126,7 +117,7 @@ grep -q '^THOTH_TIMELINE_INGEST_KEY=.\+' "$ENV_FILE" || {
 set -a; . "$ENV_FILE"; set +a
 : "${FIREBASE_PROJECT_ID:=thothcraft}"
 
-# --- 4. inference.env for brainlink -----------------------------------------
+# --- 4. inference.env for local services -----------------------------------------
 # Update keys in place — the file may already hold codex/ollama settings.
 set_env() { # set_env <file> <KEY> <value>
   if grep -q "^$2=" "$1" 2>/dev/null; then
@@ -137,35 +128,18 @@ set_env() { # set_env <file> <KEY> <value>
 }
 touch "$INFERENCE_ENV"
 info "Updating $INFERENCE_ENV"
+if [ -z "${THOTH_SSH_SOURCE_IPS:-}" ]; then
+  set_env "$ENV_FILE" THOTH_SSH_SOURCE_IPS "$(hostname -I | tr ' ' '\n' | grep -E '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[789][0-9]|1[01][0-9]|12[0-7])\.)' | paste -sd, - || true)"
+fi
 set_env "$INFERENCE_ENV" THOTH_BRAIN_REPO "$BRAIN_REPO"
 set_env "$INFERENCE_ENV" THOTH_BRAIN_API "http://127.0.0.1:${THOTH_EDGE_PORT:-$EDGE_PORT}"
 set_env "$INFERENCE_ENV" THOTH_TIMELINE_INGEST_KEY "${THOTH_TIMELINE_INGEST_KEY}"
 chmod 600 "$INFERENCE_ENV"
 
-# --- 5. brainlink user service ----------------------------------------------
-UNIT_DIR="$HOME/.config/systemd/user"
-mkdir -p "$UNIT_DIR"
-cat > "$UNIT_DIR/thoth-brainlink.service" <<UNIT
-[Unit]
-Description=Thoth Brainlink — BLE observer + commissioning peripheral for the edge brain
-After=bluetooth.service dbus.service
-
-[Service]
-Type=simple
-EnvironmentFile=$INFERENCE_ENV
-Environment=THOTH_EDGE_PORT=${THOTH_EDGE_PORT:-$EDGE_PORT}
-WorkingDirectory=$BRAIN_REPO
-ExecStart=$(command -v uv) run --with dbus-next --with bleak deploy/edge/brainlink.py
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=default.target
-UNIT
-systemctl --user daemon-reload
-systemctl --user enable --now thoth-brainlink.service \
-  && info "brainlink enabled+started" \
-  || warn "could not start thoth-brainlink.service — check: journalctl --user -u thoth-brainlink"
+# Retire the previous central on upgrades. Leave the unit available for rollback.
+if command -v systemctl >/dev/null && systemctl --user cat thoth-brainlink.service >/dev/null 2>&1; then
+  systemctl --user disable --now thoth-brainlink.service || warn "Unable to stop legacy Bluetooth host"
+fi
 
 # --- 6. firewall (best effort) ----------------------------------------------
 if have ufw && ufw status 2>/dev/null | grep -q "Status: active"; then
@@ -202,16 +176,17 @@ cat <<EOF
   LAN URL   : http://${LAN_IP:-<host-ip>}:${THOTH_EDGE_PORT:-$EDGE_PORT}
 
   Phone/desktop apps: sign in with Google, then point them at the LAN URL.
-  Devices (room nodes, watch, necklace) are autodiscovered by brainlink and
-  appear in the app's devices menu once on-air.
+  Pair Room1, watch and necklace in the phone app.
+  For uplink setup, enter the local one-time code in Hub → Devices.
+  Display it here with: docker compose --profile uplink exec uplink cat /data/pairing-code.txt
 
-  To finish account pairing set in $ENV_FILE:
-    THOTH_LOCAL_OWNER_FIREBASE_UID=<your Firebase UID>
+  Sign into the app with the same Google account to finish enrollment.
+  For an offline deployment, configure THOTH_LOCAL_OWNER_FIREBASE_UID in $ENV_FILE.
 
   Models: place a GGUF in $EDGE_DIR/models/assistant.gguf and a
   faster-whisper model in models/whisper/ for local inference.
 
   Services:
     (cd "$EDGE_DIR" && docker compose ps)   # brain + db (+llm, uplink)
-    journalctl --user -u thoth-brainlink    # BLE daemon logs
+
 EOF

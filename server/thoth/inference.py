@@ -1,9 +1,24 @@
 """OpenAI-compatible local transport. No proxy, redirects, hosted fallback or hosted key."""
 import ipaddress
+import time
 import json
 import os
 from urllib.parse import urlsplit
 import httpx
+
+
+# Don't queue the historical report backlog ahead of an interactive turn.
+# A monotonic timestamp is shared by the HTTP loop and planner threads.
+_last_turn = time.monotonic()
+
+
+def interactive():
+    global _last_turn
+    _last_turn = time.monotonic()
+
+
+def owner_recent():
+    return time.monotonic() - _last_turn < 30
 
 
 def endpoint(reason=False):
@@ -26,11 +41,11 @@ def local_endpoint(value):
 
 def model(reason=False):
     if reason:
-        return os.getenv("THOTH_REASON_MODEL", "gpt-oss:20b")
-    return os.getenv("THOTH_CHAT_MODEL") or os.getenv("THOTH_LOCAL_MODEL") or "qwen3:4b"
+        return os.getenv("THOTH_REASON_MODEL", "qwen3.5:4b")
+    return os.getenv("THOTH_CHAT_MODEL") or os.getenv("THOTH_LOCAL_MODEL") or "qwen3.5:4b"
 
 
-def structured(system, data, schema=None, fast=False):
+def structured(system, data, schema=None, fast=False, *, routine=False):
     """JSON from the reasoning model, or from the lightweight chat model when
     ``fast`` (interactive mapping that must not queue behind cognition)."""
     prompt = system + "\nReturn a single JSON object. No markdown, hidden reasoning or tools."
@@ -40,6 +55,28 @@ def structured(system, data, schema=None, fast=False):
             "response_format": {"type": "json_object"},
             "messages": [{"role": "system", "content": prompt},
                          {"role": "user", "content": json.dumps(data, default=str, ensure_ascii=False)}]}
+    if schema and (routine or "blocks" in schema.get("properties", {})):
+        if routine or os.getenv("THOTH_PLANNER_TRANSPORT") == "ollama":
+            url = endpoint()
+            if not url.endswith("/v1/chat/completions"):
+                raise ValueError("Ollama requires a local /v1 endpoint")
+            # Constrain the result with Ollama's native schema instead of repeating it as prompt text.
+            with httpx.Client(trust_env=False, timeout=45) as client:
+                response = client.post(url.removesuffix("/v1/chat/completions") + "/api/chat", json={
+                    "model":model(), "think":False, "stream":False, "format":schema,
+                    "messages":[{"role":"system","content":system}, body["messages"][1]],
+                    "options":{"temperature":0,"num_ctx":8192,"num_predict":150 if routine else 512}})
+                response.raise_for_status()
+                doc = response.json()
+            if doc.get("done_reason") == "length":
+                raise ValueError("Incomplete structured response")
+            result = json.loads(doc["message"]["content"])
+            if not isinstance(result, dict):
+                raise ValueError("Invalid structured response")
+            return result
+        body["response_format"] = {"type":"json_schema","json_schema":{"name":"task_plan","schema":schema}}
+        body["max_tokens"] = 1400
+    body["chat_template_kwargs"] = {"enable_thinking": False}
     if effort := os.getenv("THOTH_CHAT_REASONING_EFFORT" if fast else "THOTH_REASON_EFFORT"):
         body["reasoning_effort"] = effort
     timeout = 90 if fast else float(os.getenv("THOTH_LOCAL_LLM_TIMEOUT_S", "180"))
@@ -53,6 +90,7 @@ def structured(system, data, schema=None, fast=False):
 
 
 async def stream(messages):
+    interactive()
     payload = {"model": model(), "messages": messages, "stream": True, "max_tokens": 2048,
                "chat_template_kwargs": {"enable_thinking": False}}
     if effort := os.getenv("THOTH_CHAT_REASONING_EFFORT"):

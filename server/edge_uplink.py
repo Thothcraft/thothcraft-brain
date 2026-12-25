@@ -7,8 +7,7 @@ device is paired, an owner reaches every local endpoint from any network via
 ports, no private IP.
 
 Pairing (first run, or after a revoked credential): the daemon calls
-``/api/device/pairing/start``, prints the 8-character claim code to the log
-and writes it to ``THOTH_PAIRING_CODE_FILE`` for the local dashboard /
+``/api/device/pairing/start``, writes the 8-character claim code only to ``THOTH_PAIRING_CODE_FILE`` for the local dashboard /
 printed-label flow, then polls ``/api/device/pairing/status`` until the
 owner claims the code in the app. The resulting device JWT is stored in
 ``THOTH_UPLINK_STATE`` (0600) and survives restarts.
@@ -30,6 +29,7 @@ import json
 import logging
 import os
 import socket
+import re
 import sys
 import time
 import uuid
@@ -63,7 +63,7 @@ MDNS_PORT = int(os.getenv("THOTH_MDNS_PORT", os.getenv("THOTH_EDGE_PORT", "18000
 # ---------------------------------------------------------------------------
 # mDNS advertisement — the app finds headless brains on the LAN without the
 # user ever typing an IP. The TXT record carries the pairing state, so a
-# browsing app learns device_id + current claim code in one shot.
+# browsing app learns only a public identifier and pairing status.
 # ---------------------------------------------------------------------------
 
 class _MdnsAdvertiser:
@@ -95,8 +95,7 @@ class _MdnsAdvertiser:
         self._ServiceInfo = ServiceInfo
         await self._publish()
 
-    async def _publish(self, code: Optional[str] = None,
-                       device_id: Optional[str] = None,
+    async def _publish(self, device_id: Optional[str] = None,
                        paired: bool = False) -> None:
         if self._zc is None:
             return
@@ -104,7 +103,6 @@ class _MdnsAdvertiser:
         props = {
             "device_id": device_id or "",
             "paired": "1" if paired else "0",
-            "code": code or "",
             "v": "1",
         }
         info = self._ServiceInfo(
@@ -137,12 +135,16 @@ def _load_state() -> Dict[str, Any]:
         return {}
 
 
+def _private_write(path: Path, text: str) -> None:
+    import tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
+        tmp.write(text)
+    Path(tmp.name).replace(path)
+
+
 def _save_state(doc: Dict[str, Any]) -> None:
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(doc, indent=2))
-    tmp.chmod(0o600)
-    tmp.replace(STATE_FILE)
+    _private_write(STATE_FILE, json.dumps(doc, indent=2))
 
 
 def _post(path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -160,12 +162,10 @@ def _publish_code(code: str, device_id: str, expires_in: int) -> None:
         f"  code:   {code}\n"
         f"  valid:  {expires_in}s — claim it in the Thothcraft app\n")
     try:
-        CODE_FILE.write_text(text)
-        CODE_FILE.chmod(0o644)
+        _private_write(CODE_FILE, text)
     except OSError as exc:
         logger.warning("[uplink] could not write %s: %s", CODE_FILE, exc)
-    logger.info("[uplink] PAIRING CODE %s (device %s, %ss)",
-                code, device_id, expires_in)
+    logger.info("[uplink] Setup code ready on the local console for %ss", expires_in)
 
 
 def _start_pairing(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -181,7 +181,7 @@ def _start_pairing(state: Dict[str, Any]) -> Dict[str, Any]:
     })
     state["device_id"] = resp["device_id"]
     state["pairing_secret"] = resp["pairing_secret"]
-    state["last_code"] = resp["code"]
+    state.pop("last_code", None)
     state.pop("access_token", None)
     _save_state(state)
     _publish_code(
@@ -193,20 +193,20 @@ async def _ensure_pairing(state: Dict[str, Any],
                           mdns: "_MdnsAdvertiser") -> Dict[str, Any]:
     """Resolve a device JWT — resuming a pending pairing when possible."""
     if state.get("access_token") and state.get("device_id"):
+        await mdns._publish(device_id=state["device_id"], paired=True)
         return state
     if not state.get("pairing_secret"):
         state = _start_pairing(state)
-    # Advertise the live claim code (fresh or resumed) — the app's onboarding
-    # browser reads it straight off the LAN, no display needed.
+    # Discovery never carries a credential.
     await mdns._publish(
-        code=state.get("last_code"), device_id=state.get("device_id"))
+        device_id=state.get("device_id"))
     while True:
         try:
             resp = await asyncio.to_thread(
                 requests.get,
                 f"{CLOUD_URL}/api/device/pairing/status",
                 headers={"X-Pairing-Secret": state["pairing_secret"]},
-                timeout=15)
+                timeout=15, allow_redirects=False)
         except Exception as exc:
             logger.warning("[uplink] pairing status poll failed: %s", exc)
             await asyncio.sleep(PAIRING_POLL_S)
@@ -217,14 +217,14 @@ async def _ensure_pairing(state: Dict[str, Any],
             state.pop("pairing_secret", None)
             state = _start_pairing(state)
             await mdns._publish(
-                code=state.get("last_code"), device_id=state.get("device_id"))
+                device_id=state.get("device_id"))
             continue
         if resp.status_code == 410:
             logger.info("[uplink] pairing code expired; starting a new one")
             state.pop("pairing_secret", None)
             state = _start_pairing(state)
             await mdns._publish(
-                code=state.get("last_code"), device_id=state.get("device_id"))
+                device_id=state.get("device_id"))
             continue
         if resp.status_code >= 500:
             logger.warning("[uplink] pairing status %s; retrying",
@@ -238,11 +238,20 @@ async def _ensure_pairing(state: Dict[str, Any],
             continue
         doc = resp.json()
         if doc.get("status") == "paired" and doc.get("access_token"):
+            binding = doc.get("google_binding")
+            if binding is not None:
+                if (not CLOUD_URL.startswith("https://") or not isinstance(binding, str)
+                        or not re.fullmatch("[0-9a-f]{64}", binding)):
+                    raise RuntimeError("Invalid Google owner binding")
+                pin = STATE_FILE.parent / "paired-google-owner"
+                if pin.exists() and pin.read_text().strip() != binding:
+                    raise RuntimeError("Owner changed. Reset pairing locally before transferring this Brain.")
+                _private_write(pin, binding)
             state["access_token"] = doc["access_token"]
             state.pop("pairing_secret", None)
             _save_state(state)
             try:
-                CODE_FILE.write_text(
+                _private_write(CODE_FILE,
                     f"paired — device {state['device_id']}\n")
             except OSError:
                 pass
@@ -378,6 +387,13 @@ async def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s")
     state = _load_state()
+    if "last_code" in state:
+        state.pop("last_code")
+        if not state.get("access_token"):
+            state.pop("pairing_secret", None)  # rotate previously advertised code
+        _save_state(state)
+    if CODE_FILE.exists():
+        CODE_FILE.chmod(0o600)
     mdns = _MdnsAdvertiser()
     await mdns.start()
     try:

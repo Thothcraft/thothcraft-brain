@@ -3,6 +3,11 @@
 import asyncio
 import hmac
 import logging
+import ipaddress
+import threading
+import subprocess
+import tempfile
+import json
 import os
 import re
 import uuid
@@ -142,31 +147,14 @@ def edge_account(user: User = Depends(local_owner)):
 
 
 @app.get("/v1/edge/pairing-code")
-def pairing_code():
-    """LAN-scoped onboarding bootstrap for headless edge Brains.
-
-    The cloud uplink writes its current 8-character claim code to the shared
-    data volume. The app reads it over the local network during onboarding and
-    pre-fills the claim — no display, no typing. The code rotates every
-    ~10 minutes until the owner claims it; once paired this endpoint reports
-    only the device id (the code is gone). LAN-reachable only by deployment —
-    never expose this port publicly.
-    """
+def pairing_code(response: Response):
+    """Compatibility discovery endpoint. Proof of possession stays on the host."""
+    response.headers["Cache-Control"] = "no-store"
     try:
-        text = Path("/data/pairing-code.txt").read_text()
+        paired = Path("/data/pairing-code.txt").read_text().startswith("paired ")
     except OSError:
-        return {"paired": False, "device_id": None, "code": None}
-    device_id = code = None
-    paired = False
-    for line in text.splitlines():
-        s = line.strip()
-        if s.lower().startswith("device:"):
-            device_id = s.split(":", 1)[1].strip()
-        elif s.lower().startswith("code:"):
-            code = s.split(":", 1)[1].strip()
-        elif s.lower().startswith("paired"):
-            paired = True
-    return {"paired": paired, "device_id": device_id, "code": code}
+        paired = False
+    return {"paired": paired}
 
 
 @app.get("/v1/local/compute-link")
@@ -406,20 +394,30 @@ def _ssh_state_dir() -> Path:
     return d
 
 
+_ssh_lock = threading.RLock()
+
+
 def _brain_keypair() -> tuple[Path, Path]:
+    with _ssh_lock:
+        return _ensure_ssh_keys()
+
+
+def _ensure_ssh_keys() -> tuple[Path, Path]:
     """Generate the brain's ed25519 keypair once; return (private, public)."""
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     d = _ssh_state_dir()
     priv, pub = d / "id_ed25519", d / "id_ed25519.pub"
-    if not priv.exists() or not pub.exists():
+    if not priv.exists():
         key = Ed25519PrivateKey.generate()
         priv.write_bytes(key.private_bytes(
             serialization.Encoding.PEM,
             serialization.PrivateFormat.OpenSSH,
             serialization.NoEncryption()))
         priv.chmod(0o600)
+    if not pub.exists():
+        key = serialization.load_ssh_private_key(priv.read_bytes(), password=None)
         pub.write_bytes(key.public_key().public_bytes(
             serialization.Encoding.OpenSSH,
             serialization.PublicFormat.OpenSSH) + b" thothcraft-edge-brain\n")
@@ -431,7 +429,9 @@ def edge_ssh_public_key(user: User = Depends(local_owner)):
     """The brain's SSH public key — signed-in desktops install it so the brain
     can reach them over SSH for remote automation."""
     _, pub = _brain_keypair()
-    return {"public_key": pub.read_text().strip()}
+    addresses = os.getenv("THOTH_SSH_SOURCE_IPS", "").split(",")
+    return {"public_key": pub.read_text().strip(), "source_addresses": [
+        ip for ip in addresses if _private_address(ip)]}
 
 
 class SshTargetBody(BaseModel):
@@ -440,6 +440,64 @@ class SshTargetBody(BaseModel):
     port: int = Field(default=22, ge=1, le=65535)
     device_name: str = Field(default="", max_length=128)
     host_public_keys: list[str] = Field(default_factory=list, max_length=8)
+    platform: str = Field(default="", max_length=20)
+
+
+def _private_address(value):
+    try:
+        addr = ipaddress.IPv4Address(value)
+    except (ValueError, TypeError):
+        return False
+    return any(addr in ipaddress.ip_network(net) for net in (
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
+
+
+def _host_key(value):
+    from cryptography.hazmat.primitives.serialization import load_ssh_public_key
+    if not isinstance(value, str) or len(value) > 4096 or "\n" in value or "\r" in value:
+        return None
+    parts = value.split()
+    if len(parts) < 2 or parts[0] not in ("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256"):
+        return None
+    key = " ".join(parts[:2])
+    try:
+        load_ssh_public_key(key.encode("ascii"))
+    except Exception:
+        return None
+    return key
+
+
+def _run_registered(target, command, known_hosts):
+    addr, user = target["address"], target["ssh_user"]
+    if not _private_address(addr) or not re.fullmatch(r"[a-zA-Z0-9_.][a-zA-Z0-9_.-]{0,63}", user):
+        raise ValueError("Invalid SSH registration")
+    cmd = ["ssh", "-F", "/dev/null", "-T", "-i", str(_brain_keypair()[0]),
+           "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+           "-o", "GlobalKnownHostsFile=/dev/null", "-o", f"UserKnownHostsFile={known_hosts}",
+           "-o", "ConnectTimeout=4", "-o", "ClearAllForwardings=yes",
+           "-p", str(target["port"]), "--", user + "@" + addr, command]
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    return result.returncode, result.stdout.strip()[:4000]
+
+
+def _targets():
+    path = _ssh_state_dir() / _SSH_TARGETS_FILE
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text())
+
+
+def registered_check(platform, command):
+    rows = [t for t in _targets().values() if t.get("platform") == platform and t.get("verified")]
+    if len(rows) != 1:
+        raise ValueError("Choose a unique registered device before running this check")
+    return _run_registered(rows[0], command, _ssh_state_dir() / _KNOWN_HOSTS_FILE)
+
+
+def _replace_private(path, content):
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+        f.write(content)
+    Path(f.name).replace(path)
 
 
 _SSH_TARGETS_FILE = "ssh-targets.json"
@@ -461,33 +519,43 @@ def _write_known_hosts(targets: dict) -> None:
                 host = f"[{addr}]:{port}" if port != 22 else addr
                 lines.append(f"{host} {parts[0]} {parts[1]}")
     path = d / _KNOWN_HOSTS_FILE
-    path.write_text("\n".join(sorted(set(lines))) + ("\n" if lines else ""))
-    path.chmod(0o600)
+    _replace_private(path, "\n".join(sorted(set(lines))) + ("\n" if lines else ""))
 
 
 @app.post("/v1/edge/devices/ssh", status_code=201)
 def register_ssh_target(body: SshTargetBody, user: User = Depends(local_owner)):
-    """Desktop reports an SSH endpoint it enabled for the brain."""
-    import json as _json
-    path = _ssh_state_dir() / _SSH_TARGETS_FILE
-    try:
-        targets = _json.loads(path.read_text())
-    except (OSError, ValueError):
-        targets = {}
-    targets[body.device_name or body.ssh_user] = {
-        "ssh_user": body.ssh_user,
-        "addresses": [a for a in body.addresses if re.fullmatch(r"[0-9a-fA-F:.%]+", a)],
-        "port": body.port,
-        "host_public_keys": [
-            k for k in body.host_public_keys
-            if k.split() and k.split()[0].startswith(("ssh-", "ecdsa-"))
-        ],
-        "registered_at": _now(),
-    }
-    path.write_text(_json.dumps(targets, indent=2))
-    path.chmod(0o600)
-    _write_known_hosts(targets)
-    return {"registered": True}
+    """Require the actual desktop to prove the host key and account before saving it."""
+    if not re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}", body.ssh_user):
+        raise HTTPException(422, "Invalid SSH account name")
+    keys = sorted({key for raw in body.host_public_keys if (key := _host_key(raw))})
+    addresses = list(dict.fromkeys(a for a in body.addresses if _private_address(a)))
+    if not keys or not addresses or body.platform not in ("windows", "mac", "linux", ""):
+        raise HTTPException(422, "Valid host public keys and private IPv4 addresses required")
+    name = body.device_name or body.ssh_user
+    target = {"ssh_user":body.ssh_user, "port":body.port, "platform":body.platform,
+              "host_public_keys":keys, "registered_at":_now()}
+    for addr in addresses:
+        host = f"[{addr}]:{body.port}" if body.port != 22 else addr
+        with tempfile.NamedTemporaryFile("w", dir=_ssh_state_dir()) as pin:
+            pin.writelines(f"{host} {k}\n" for k in keys)
+            pin.flush()
+            try:
+                rc, result = _run_registered({**target, "address":addr}, "whoami", pin.name)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+        if rc == 0 and result.rsplit("\\",1)[-1].casefold() == body.ssh_user.casefold():
+            break
+    else:
+        raise HTTPException(409, "SSH verification failed. Check Remote Login, the firewall and the paired Brain key.")
+    with _ssh_lock:
+        targets = _targets()
+        existing = targets.get(name)
+        if existing and existing.get("verified") and not set(keys).intersection(existing["host_public_keys"]):
+            raise HTTPException(409, "Host identity changed. Remove the existing registration first.")
+        targets[name] = {**target, "address":addr, "addresses":[addr], "verified":True}
+        _write_known_hosts(targets)
+        _replace_private(_ssh_state_dir() / _SSH_TARGETS_FILE, json.dumps(targets))
+    return {"registered": True, "verified": True}
 
 
 @app.get("/v1/edge/devices/ssh")

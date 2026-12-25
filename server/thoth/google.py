@@ -1,9 +1,10 @@
 """Google Drive for Thoth tasks: OAuth (loopback code flow) + Drive v3 REST.
 
 Docs and Sheets go through Drive conversion/export so a single ``drive`` scope
-covers every template. Defaults to the same public rclone Drive client the
-room node uses; set THOTH_GOOGLE_CLIENT_ID/SECRET to use your own.
+covers every template. Use a project-owned desktop OAuth client configured on the Brain.
 """
+import base64
+import secrets
 import hashlib
 import json
 import os
@@ -11,8 +12,8 @@ import time
 from urllib.parse import urlencode
 import httpx
 
-CLIENT_ID = os.getenv("THOTH_GOOGLE_CLIENT_ID", "202264815644.apps.googleusercontent.com")
-CLIENT_SECRET = os.getenv("THOTH_GOOGLE_CLIENT_SECRET", "X4Z3ca8xfWDb1Voo-F9a7ZxJ")
+CLIENT_ID = os.getenv("THOTH_GOOGLE_CLIENT_ID", "").strip()
+CLIENT_SECRET = os.getenv("THOTH_GOOGLE_CLIENT_SECRET", "").strip()
 REDIRECT = "http://127.0.0.1:53682/"
 SCOPE = "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/calendar"
 API = "https://www.googleapis.com/drive/v3/files"
@@ -26,25 +27,33 @@ class NeedsGoogle(Exception):
     pass
 
 
-def auth_url(state):
-    return "https://accounts.google.com/o/oauth2/auth?" + urlencode({
-        "client_id": CLIENT_ID, "redirect_uri": REDIRECT, "response_type": "code",
-        "scope": SCOPE, "access_type": "offline", "prompt": "consent", "state": state})
+def new_verifier():
+    return secrets.token_urlsafe(64)
 
 
-def exchange(store, code):
+def auth_url(state, redirect, verifier):
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode()
+    return "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+        "code_challenge": challenge, "code_challenge_method": "S256",
+        "client_id": CLIENT_ID, "redirect_uri": redirect, "response_type": "code",
+        "scope": SCOPE, "access_type": "offline", "prompt": "select_account consent", "state": state})
+
+
+def exchange(code, redirect, verifier):
     with httpx.Client(timeout=30) as client:
         r = client.post("https://oauth2.googleapis.com/token", data={
-            "code": code, "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
-            "redirect_uri": REDIRECT, "grant_type": "authorization_code"})
+            "code": code, "client_id": CLIENT_ID, "code_verifier": verifier,
+            **({"client_secret": CLIENT_SECRET} if CLIENT_SECRET else {}),
+            "redirect_uri": redirect, "grant_type": "authorization_code"})
         r.raise_for_status()
         token = r.json()
         about = client.get("https://www.googleapis.com/drive/v3/about?fields=user",
                            headers={"Authorization": "Bearer " + token["access_token"]}).json()
     token["expires_at"] = time.time() + token.get("expires_in", 3600) - 60
     token["email"] = about.get("user", {}).get("emailAddress", "")
-    store.put("google_token", token)
-    return token["email"]
+    if not token["email"] or not token.get("refresh_token"):
+        raise ValueError("Missing Google account")
+    return token
 
 
 def account(store):
@@ -65,13 +74,15 @@ class Drive:
         if time.time() >= self.token.get("expires_at", 0):
             r = self.http.post("https://oauth2.googleapis.com/token", data={
                 "refresh_token": self.token["refresh_token"], "client_id": CLIENT_ID,
-                "client_secret": CLIENT_SECRET, "grant_type": "refresh_token"})
+                **({"client_secret": CLIENT_SECRET} if CLIENT_SECRET else {}), "grant_type": "refresh_token"})
             if r.status_code in (400, 401):
-                self.store.put("google_token", {})
+                if account(self.store) == self.token.get("email"):
+                    self.store.put("google_token", {})
                 raise NeedsGoogle()
             r.raise_for_status()
             self.token.update(r.json(), expires_at=time.time() + r.json().get("expires_in", 3600) - 60)
-            self.store.put("google_token", self.token)
+            if account(self.store) == self.token.get("email"):
+                self.store.put("google_token", self.token)
         return {"Authorization": "Bearer " + self.token["access_token"]}
 
     def _call(self, method, url, **kw):

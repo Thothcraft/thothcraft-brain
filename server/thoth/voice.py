@@ -27,20 +27,21 @@ def wav(pcm):
     return buffer.getvalue()
 
 
-def issue(rt, source):
+def issue(rt, source, scopes=()):
     now = time.monotonic()
     rt.tickets = {k: v for k, v in rt.tickets.items() if v[0] > now}
     if len(rt.tickets) >= 32 or len(rt.sessions) >= 6:
         raise HTTPException(429, "Too many voice sessions")
     ticket = secrets.token_urlsafe(32)
-    rt.tickets[ticket] = (now + 30, source)
+    rt.tickets[ticket] = (now + 30, source, scopes)
     return {"ticket": ticket, "path": "/v1/thoth/voice/stream", "expires_in": 30,
             "thread_id": "main", "format": "pcm_s16le", "sample_rate": 16000,
             "interruptible": rt.store.persona().interruption}
 
 
 class Session:
-    def __init__(self, ws, rt, source):
+    def __init__(self, ws, rt, source, scopes=()):
+        self.scopes = scopes
         self.ws, self.rt, self.source = ws, rt, source
         self.buffer = bytearray()
         self.turn_id = None
@@ -67,7 +68,9 @@ class Session:
 
     async def preview(self, data):
         try:
-            partial = await asyncio.to_thread(transcribe, wav(data))
+            from server.local_media import transcribe_segments
+            segments = await asyncio.to_thread(transcribe_segments, wav(data), maximum_seconds=5, preview=True)
+            partial = " ".join(s.text.strip() for s in segments)
             if partial:
                 await self.send("transcript.partial", text=partial)
         except Exception:
@@ -89,7 +92,9 @@ class Session:
                 return
             self.rt.last_source = self.source.split(":")[0]
             turn = Turn(text=text, turn_id=self.turn_id, source=self.source)
-            self.rt.conversation.submit(turn)
+            from .live_reference import reference
+            live = await reference(self.rt, text, self) if self.source != "minecraft" else {}
+            self.rt.conversation.submit(turn, evidence=live)
             phrase = ""
             async for event in self.rt.events.stream(0, self.turn_id):
                 if not event:
@@ -127,7 +132,7 @@ class Session:
                     self.turn_id = uuid.uuid4().hex
                 self.buffer.extend(data)
                 if len(self.buffer) >= self.next_partial and (not self.partial or self.partial.done()):
-                    self.next_partial = len(self.buffer) + 32000
+                    self.next_partial = len(self.buffer) + 64000
                     self.partial = asyncio.create_task(self.preview(bytes(self.buffer[-160000:])))
                 continue
             if not frame.get("text") or len(frame["text"]) > 2048:
@@ -156,7 +161,7 @@ async def connect(ws, rt):
         if not record or record[0] < time.monotonic() or len(rt.sessions) >= 6:
             await ws.close(code=1008)
             return
-        session = rt.sessions[key] = Session(ws, rt, record[1])
+        session = rt.sessions[key] = Session(ws, rt, record[1], record[2])
         await asyncio.wait_for(session.receive(), 1800)
     except (WebSocketDisconnect, asyncio.TimeoutError, KeyError, ValueError, TypeError, AttributeError):
         pass

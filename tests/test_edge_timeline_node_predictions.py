@@ -65,3 +65,52 @@ def test_raw_high_rate_schemas_do_not_land_on_timeline():
     finally:
         session.close()
         engine.dispose()
+
+
+def test_room_projection_keeps_raw_evidence_and_distinct_rooms():
+    from server.v1.radar_timeline import project
+    def prediction(second, value, room='Room1'):
+        zone = value == 'R_FAR'
+        return dict(id='node:'+str(second),ts=f'2026-12-01T12:00:{second:02d}+00:00',device=room,
+                    kind='location' if zone else 'occupancy',label=value,
+                    detail=json.dumps(dict(label=value,model='zone-snr@1' if zone else 'presence-rf-radar@3',
+                                 scores={'L':1,'M':3,'R':3.01},range_m=2.8,confidence=.85)))
+    events = [prediction(1,'occupied'),prediction(2,'empty'),prediction(3,'occupied'),
+              prediction(4,'R_FAR'),prediction(5,'empty','Other')]
+    raw = json.dumps(events)
+    shown = project(events[::-1])
+    assert len(shown) == 3 and json.dumps(events) == raw
+    assert [x['label'] for x in shown] == ['empty','Middle–right · 2.8 m','occupied']
+    assert project(events+[prediction(7,'empty')])[0]['label']=='empty'
+    assert all(x['kind'] != 'location' for x in project(events+[prediction(7,'empty')]))
+
+
+
+def test_full_day_keeps_coverage_and_reports_both_limits(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from fastapi import Response
+    from server.v1 import edge_timeline as et
+    now = datetime(2026, 12, 24, 23, 59, tzinfo=timezone.utc)
+    events = [{"id": f"{m}:{i}", "ts": (now-timedelta(minutes=m)).isoformat()}
+              for m in range(1440) for i in range(5)]
+    counts = [(now-timedelta(minutes=m), 5) for m in range(1440)]
+    monkeypatch.setattr(et, "clock", lambda: now)
+    monkeypatch.setattr(et, "require_owner", lambda *args: None)
+    monkeypatch.setattr(et, "report_config", lambda *args: {"interval_minutes": 10})
+    monkeypatch.setattr(et, "observations", lambda db, owner, start, end, n: events[:n])
+    db = SimpleNamespace(execute=lambda *a: SimpleNamespace(all=lambda: counts),
+                         scalars=lambda *a: SimpleNamespace(all=lambda: []))
+    def read():
+        return et.timeline(Response(), minutes=1440, end=None, user=SimpleNamespace(userId="me"), db=db)
+    result = read()
+    assert not result["truncated"]
+    assert all(m["observation_count"] == 5 for m in result["minutes"])
+    counts[0] = (now, 30001)
+    assert read()["truncated"]
+    counts[0] = (now, 5)
+    events.extend(events[:5000])
+    capped = read()
+    assert capped["truncated"]
+    assert sum(m["observation_count"] for m in capped["minutes"]) == 11520
+    assert et._timeline_limit(60) == 5000

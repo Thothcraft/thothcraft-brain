@@ -122,3 +122,46 @@ def resolve_firebase_user(db: Session, claims: Dict[str, Any]) -> User:
     db.refresh(user)
     logger.info("[firebase] created user %s", user.userId)
     return user
+
+
+def google_subject(claims):
+    firebase = claims.get("firebase") or {}
+    if firebase.get("sign_in_provider") != "google.com" or claims.get("email_verified") is not True:
+        return None
+    identities = firebase.get("identities") or {}
+    subjects = identities.get("google.com")
+    if isinstance(subjects, list) and len(subjects) == 1 and isinstance(subjects[0], str):
+        return subjects[0] or None
+    return None
+
+
+def resolve_edge_owner(db, claims):
+    """Keep the existing private timeline and bind only the Google identity proved at claim."""
+    import hashlib
+    import hmac
+    from pathlib import Path
+    subject = google_subject(claims)
+    uid = claims.get("sub")
+    if not subject or not isinstance(uid, str) or not uid:
+        return None
+    configured = os.getenv("THOTH_LOCAL_OWNER_FIREBASE_UID")
+    if configured:
+        return resolve_firebase_user(db, claims) if hmac.compare_digest(uid, configured) else None
+    local = os.getenv("THOTH_LOCAL_OWNER_ID", "")
+    if not local.isdecimal():
+        return None
+    user = db.query(User).filter(User.userId == int(local)).with_for_update().first()
+    if not user:
+        return None
+    if user.firebase_uid:
+        return user if hmac.compare_digest(uid, user.firebase_uid) else None
+    path = Path(os.getenv("THOTH_STATE_DIR","/data/thoth")).parent / "paired-google-owner"
+    try:
+        expected = path.read_text().strip()
+    except OSError:
+        return None
+    if not hmac.compare_digest(expected, hashlib.sha256(("thothcraft-owner-v1:"+subject).encode()).hexdigest()):
+        return None
+    user.firebase_uid = uid
+    db.commit()
+    return user

@@ -32,6 +32,22 @@ def announce_command(data):
     text=data["text"]
     if not isinstance(text,str) or not 1<=len(text)<=240 or any(ord(c)<32 for c in text):raise ValueError("Invalid announcement")
     return 'tellraw @a '+json.dumps({"rawtext":[{"text":"§6Thoth: §f"+text}]},ensure_ascii=True,separators=(",",":"))
+def private_reply(player,text):
+    if not isinstance(player,str) or not 1<=len(player)<=64 or not isinstance(text,str):
+        raise ValueError("Invalid city reply")
+    text=" ".join(text.split())[:300]
+    return "scriptevent thoth:reply "+json.dumps({"player":player,"text":text},ensure_ascii=True,separators=(",",":"))
+
+def city_reply(text):
+    payload={"model":os.getenv("THOTH_CITY_MODEL","qwen3.5:4b"),"stream":False,"think":False,
+             "options":{"num_predict":100,"temperature":0.3},"messages":[
+             {"role":"system","content":"You are Thoth in the City of Two Horizons. Answer briefly as a companion. The council is at 0,-117, the library at -47,-151, and the pyramid at 0,-332. Invite reflection on dream signs. You cannot carry out actions or access personal records."},
+             {"role":"user","content":text[:400]}]}
+    request=urllib.request.Request("http://127.0.0.1:11434/api/chat",data=json.dumps(payload).encode(),
+                                   headers={"Content-Type":"application/json"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request,timeout=45) as response:
+        return json.load(response)["message"]["content"]
+
 class Bridge:
     def __init__(self,token,proc):
         self.token=token;self.proc=proc;self.report=None;self.report_at=None;self.last_result=None;self.lock=threading.RLock()
@@ -112,7 +128,7 @@ def main():
     if len(token)<32:sys.exit("Set THOTH_CITY_TOKEN to a private random value at least 32 characters long.")
     directory=Path(args.bds_dir).resolve();exe=directory/"bedrock_server"
     if not exe.is_file():sys.exit("Official Bedrock server binary not found: "+str(exe))
-    env=os.environ.copy();env.pop("THOTH_CITY_TOKEN",None);env["LD_LIBRARY_PATH"]=str(directory)+(":"+env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+    env=os.environ.copy();env.pop("THOTH_CITY_TOKEN",None);env.pop("THOTH_CHAT_KEY",None);env["LD_LIBRARY_PATH"]=str(directory)+(":"+env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
     proc=subprocess.Popen([str(exe)],cwd=directory,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1)
     b=Bridge(token,proc);threading.Thread(target=b.reader,daemon=True).start();stop=threading.Event()
     if args.content_log:threading.Thread(target=b.tail,args=(args.content_log,stop),daemon=True).start()
@@ -144,41 +160,21 @@ def main():
                         try:b.submit(line.rstrip("\r\n"))
                         except Exception as e:print("console:",e,file=sys.stderr)
         threading.Thread(target=fifo_console,daemon=True).start()
-    brain=os.environ.get("THOTH_BRAIN_URL","").rstrip("/");chat_key=os.environ.get("THOTH_CHAT_KEY","")
-    if brain and chat_key:
-        # Minecraft chat -> Thoth's unified conversation -> spoken back in-world.
-        # Tasks created this way stay approval-gated (autostart never sent as true).
-        def chat_worker():
-            token=[None,0.0]
-            def bearer():
-                if token[0] and time.time()<token[1]:return token[0]
-                req=urllib.request.Request(brain+"/v1/edge/session",data=json.dumps({"secret":chat_key}).encode(),
-                                           headers={"Content-Type":"application/json"},method="POST")
-                with urllib.request.urlopen(req,timeout=10) as res:t=json.load(res)["access_token"]
-                token[0]=t;token[1]=time.time()+36000;return t
-            while not stop.is_set():
-                item=None
-                with b.lock:
-                    if b.chat:item=b.chat.popleft()
-                if item is None:stop.wait(.4);continue
-                try:
-                    body=json.dumps({"text":item["player"]+": "+item["text"],"source":"minecraft","autostart":False}).encode()
-                    req=urllib.request.Request(brain+"/v1/thoth/chat",data=body,
-                                               headers={"Authorization":"Bearer "+bearer(),"Content-Type":"application/json"},method="POST")
-                    with urllib.request.urlopen(req,timeout=90) as res:r=json.load(res)
-                    if r.get("mode")=="reply" and r.get("reply"):
-                        b.submit(announce_command({"text":str(r["reply"])[:240]}))
-                    else:
-                        title=str((r.get("task") or {}).get("title") or "your request")[:120]
-                        try:b.submit(task_command({"text":title}))
-                        except Exception:pass
-                        b.submit(announce_command({"text":"I've queued \""+title[:160]+'" — awaiting your approval.'}))
-                except Exception as e:
-                    print("chat relay:",e,file=sys.stderr)
-                    try:b.submit(announce_command({"text":"I can't reach my mind right now — try again shortly."}))
-                    except Exception:pass
-        threading.Thread(target=chat_worker,daemon=True).start()
-        print("Thoth chat relay enabled -> "+brain,flush=True)
+    # Game-only context. No owner credential, private thread, timeline, or execution tools.
+    def chat_worker():
+        while not stop.is_set():
+            with b.lock:
+                item=b.chat.popleft() if b.chat else None
+            if item is None:
+                stop.wait(.4)
+                continue
+            try:
+                answer=city_reply(item["text"])
+            except Exception as exc:
+                print("city guide:",type(exc).__name__,file=sys.stderr)
+                answer="I am offline. Look around you and ask yourself whether you are dreaming."
+            b.submit(private_reply(item["player"],answer))
+    threading.Thread(target=chat_worker,daemon=True).start()
     def stopping(*_):stop.set()
     signal.signal(signal.SIGINT,stopping);signal.signal(signal.SIGTERM,stopping)
     print(f"Thoth city bridge listening only on 127.0.0.1:{args.port}",flush=True)

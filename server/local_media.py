@@ -22,7 +22,7 @@ def speech_model():
     return WhisperModel(str(path), device="cpu", compute_type="int8", local_files_only=True)
 
 
-def transcribe_segments(audio: bytes, *, maximum_seconds: int | None = None):
+def transcribe_segments(audio: bytes, *, maximum_seconds: int | None = None, preview: bool = False):
     import numpy as np
 
     # Pass a 16 kHz waveform to faster-whisper. This keeps audio decoding on the
@@ -38,10 +38,16 @@ def transcribe_segments(audio: bytes, *, maximum_seconds: int | None = None):
         raise HTTPException(422, "Could not decode audio") from None
     if not decoded:
         return []
-    with speech_slot:
+    if not speech_slot.acquire(blocking=not preview):
+        return []
+    try:
         waveform = np.frombuffer(decoded, dtype="<f4")
-        segments, _ = speech_model().transcribe(waveform, vad_filter=True)
+        # A speculative preview must not queue behind committed recognition.
+        options = dict(beam_size=1, best_of=1, temperature=0.0, condition_on_previous_text=False) if preview else {}
+        segments, _ = speech_model().transcribe(waveform, vad_filter=True, **options)
         return [segment for segment in segments if segment.text.strip()]
+    finally:
+        speech_slot.release()
 
 
 def synthesize(text: str, *, voice: str = 'en') -> bytes:

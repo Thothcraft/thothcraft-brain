@@ -913,7 +913,7 @@ async def _stream_edge_reply(user_id, session, question, messages, effort):
     )
     task = asyncio.create_task(complete(prompt, effort=effort))
     try:
-        yield "think: Waiting for local Codex\n\n"
+        yield "think: Waiting for Thoth\n\n"
         while not task.done():
             done, _ = await asyncio.wait({task}, timeout=10)
             if not done:
@@ -922,7 +922,7 @@ async def _stream_edge_reply(user_id, session, question, messages, effort):
         await asyncio.to_thread(_store_edge_reply, user_id, session, question, answer)
         yield _sse_frame("done", _wire_message(str(uuid.uuid4()), "ai", answer))
     except CodexBusy:
-        yield 'error: {"message":"Local Codex is busy. Try again shortly.","error":"unavailable"}\n\n'
+        yield 'error: {"message":"Thoth is busy. Try again shortly.","error":"unavailable"}\n\n'
     except Exception:
         logger.exception("Edge chat failed for user %s", user_id)
         yield 'error: {"message":"Local chat is unavailable right now","error":"unavailable"}\n\n'

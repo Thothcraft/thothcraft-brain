@@ -9,9 +9,9 @@ The Railway deployment configuration is independent of this project.
 ## Install on any Linux desktop (`install.sh`)
 
 `install.sh` sets up the whole stack on a networked Linux desktop — no BLE
-provisioning of the host needed. It checks Docker/uv/BlueZ, generates `.env`
-secrets, binds the API to `0.0.0.0` so LAN users can reach it, installs the
-`thoth-brainlink` user service (sense nodes and wearables are autodiscovered),
+provisioning of the host needed. It checks Docker and Git, generates `.env`
+secrets, binds the API to `0.0.0.0` so LAN users can reach it, retires the
+legacy Bluetooth host so enrolled apps own peripheral discovery,
 and starts the Compose stack. Internet access is required for sign-in/OAuth.
 
 ```sh
@@ -24,14 +24,45 @@ Run it outside the repo and it clones `Thothcraft/thothcraft-brain` to
 safe: existing `.env`/`inference.env` values are preserved. The steps below
 document the equivalent manual setup.
 
+## Pair one owner and their devices
+
+Use the matching Hub and cloud API release with Google-bound pairing. An older
+cloud release cannot supply the owner binding for a fresh installation.
+Run the installer with `--uplink`. At the Brain console, change to
+`deploy/edge` and read the short-lived setup code.
+
+```sh
+docker compose --profile uplink exec uplink cat /data/pairing-code.txt
+```
+
+Sign in to Hub with Google and enter the code in Devices. The local console
+provides proof of possession. Discovery and the public pairing status report
+only whether a Brain is paired. Keep the code, private uplink state and local
+service key out of logs and screenshots. Use HTTPS for the cloud connection.
+The uplink pins the Google account binding locally, then the first matching
+Google sign-in in the app binds the Firebase UID to the local owner. Other
+phones and computers use that same Google account. Keep this data volume
+when updating a Brain. Switching owners requires a separate local reset.
+
+The paired desktop app requests OS authorization for remote access and
+registers the Brain's public key, the desktop's host keys and private addresses.
+Verify a successful connection in the device status before relying on SSH.
+A clean Windows install still requires a live test of the elevation and
+OpenSSH feature installation. On macOS, allow Remote Login if macOS requests
+it. Never copy the Brain's private SSH key to an app. Android uses separate
+on-device authorizations in the private build. Keep the LAN API behind an
+authenticated TLS endpoint or a trusted loopback tunnel for normal use.
+
 ## Start
 
 From this directory, copy `.env.example` to `.env`. Generate separate values
 with `openssl rand -hex 32` for the database password and signing key. Keep
 the same database password for the lifetime of the volume. Set
-`FIREBASE_PROJECT_ID` to the Thothcraft Android `thoth` profile Firebase project ID (`thothcraft`) and
-`THOTH_LOCAL_OWNER_FIREBASE_UID` to the Firebase UID of the local owner.
-Brain matches the owner only after verifying the Firebase ID token.
+`FIREBASE_PROJECT_ID` to the Thothcraft Android `thoth` profile Firebase project ID (`thothcraft`) and leave
+`THOTH_LOCAL_OWNER_FIREBASE_UID` blank for a new Hub-bound installation.
+For a manually provisioned offline owner, set the verified owner's Firebase
+UID explicitly. The app still needs a Google sign-in and a valid ID token.
+The local service key is a high-privilege credential for internal components.
 
 Put a GGUF instruction model in `models/assistant.gguf`, or set `THOTH_GGUF` to the first shard of a split model. The current CPU deployment uses Qwen2.5 14B Instruct Q4_K_M. Keep all shards in the same directory. Install a complete
 CTranslate2 faster-whisper model in `models/whisper/`. A different GGUF
@@ -58,9 +89,8 @@ converge in the same local account when both present tokens for the configured
 Firebase UID. Use an authenticated HTTPS reverse proxy for other machines
 and set the desktop client’s `THOTH_BRAIN_URL` to that HTTPS origin.
 
-An isolated development stack can use `THOTH_EDGE_ACCESS_KEY` and
-`POST /v1/edge/session` with Firebase disabled. This mode is intended for
-local API smoke tests; the desktop sign-in screen uses Google.
+The uplink uses `THOTH_EDGE_ACCESS_KEY` with `POST /v1/edge/session`.
+The key grants local owner access. Never ship it in a client bundle.
 
 ## Local data
 
@@ -168,21 +198,55 @@ observations locally when the SSH bridge reconnects or Edge Brain is down.
 
 ## Persistent Thoth models
 
-The shared runtime holds its owner ledger on the existing data volume under
-/data/thoth. Configure THOTH_REASON_URL and THOTH_REASON_MODEL for the existing
-GPT-OSS-20B server, with a Docker-reachable local address (a host-only loopback
-listener may require an approved local bridge). Configure THOTH_CHAT_URL and
-THOTH_CHAT_MODEL separately. For a dedicated CPU-only lightweight GGUF, put
-thoth-chat.gguf in the models directory and launch the optional profile:
+For the local Ollama profile, use `THOTH_CHAT_TRANSPORT=ollama`,
+`THOTH_PLANNER_TRANSPORT=ollama`, a container-reachable private
+`THOTH_CHAT_URL` ending in `/v1` and `THOTH_CHAT_MODEL=qwen3.5:4b`.
+The conversation router and planner use native structured responses with
+thinking disabled. Set `THOTH_CONTEXT_TRANSPORT=ollama` to summarize up to
+ten recent sensor groups on startup and timer cycles. This mode can only
+update summaries and cite observed events. Map inference runs separately
+on the periodic timer, at most hourly. Questions, interest matches and
+other explicit triggers retain full reasoning. Known host checks use
+fixed commands with output checks.
+Use OpenJiuwen with `qwen3.5:35b` on local Ollama for screen actions.
+Each decision and independent verification runs through an isolated worker.
+Whisper handles transcription. Set THOTH_WHISPER_MODEL to a local CTranslate2
+directory under /models. For multilingual capture use the multilingual small
+weights. A larger model can increase warm latency on CPU. For Google Drive
+and Calendar, set THOTH_GOOGLE_CLIENT_ID to the Google Auth Platform desktop
+client ID. PKCE is mandatory in this connector. Set THOTH_GOOGLE_CLIENT_SECRET
+only if required by the registered desktop client. Keep these settings in
+the owner-only environment file. Each user grants access in their own app.
+ The conversation model also handles scheduling
+and summaries. Keep all model endpoints private.
 
-```sh
-docker compose --profile thoth-chat config --quiet
-docker compose --profile thoth-chat up -d --build brain chat-llm
-```
+On a machine with limited GPU memory, install the user units
+`thothcraft-chat.service`, `thothcraft-chat-bridge.service` and
+`thothcraft-chat-bridge.socket`. Set the socket address to this installation’s
+private Docker gateway before enabling the socket. Set THOTH_CHAT_URL,
+THOTH_REASON_URL and THOTH_LOCAL_LLM_URL to the gateway on port 11435 with
+the /v1 suffix. Set THOTH_CODEX_OLLAMA_URL to http://127.0.0.1:11435/v1 and
+THOTH_CODEX_NATIVE_URL to an empty string in the private inference environment.
+The vision service remains on port 11434. The old GGUF service is opt-in.
 
-Alternatively use a local OpenAI-compatible server with the installed
-lightweight model ID. Do not send owner context to a hosted endpoint. The
-existing llm service is independent and can be retained for legacy tasks.
+### Owner integrations
+
+Project administration is separate from the Firebase user identity and each
+owner’s connected accounts. Keep the existing Firebase project ID and app
+registrations. Configure project-owned desktop Google OAuth credentials in the
+private Brain environment. Configure a GitHub OAuth app with device flow enabled
+and a Microsoft public client with delegated User.Read and Files.Read permissions.
+Browser shortcuts open the service in its own session. Disconnect removes local
+credentials. Revoke remote grants on the provider’s security page when needed.
+
+Run `bash deploy/edge/obsidian-sync.sh connect` in a private local terminal to
+sign in through the official Obsidian Headless client and choose an existing
+remote vault. The initial sync must succeed before enabling continuous sync.
+The Brain can create new Markdown files only in the selected vault. Use
+`obsidian-sync.sh status` to verify the service or `obsidian-sync.sh stop` to
+stop it. Overleaf supports discovery of existing Git checkouts and their project
+links. Place each checkout directly under the shared Thothcraft directory.
+
 See ../../docs/thoth-runtime.md for API details, policies and client migration.
 The new streaming gateway requires a direct trusted connection to Edge Brain;
 the existing cloud relay is HTTP request/response only and does not yet tunnel
@@ -248,8 +312,8 @@ text from a fresh frame, and only while the optional agent mode is enabled.
 For owner-approved closed-loop GUI tasks, configure `THOTH_VISION_URL` and
 `THOTH_VISION_MODEL` with an image-capable, local OpenAI-compatible endpoint
 (GPT-OSS is a text model). The `desktop.task` template requests approval for
-one specific goal, then observes, acts, and observes again; it stops on human
-control takeover, lost frames, uncertainty or after 30 actions / five minutes.
+one specific goal, then observes, acts, and observes again. It stops on human
+control takeover, lost frames, uncertainty or the configured action and time limits.
 It does not send screenshots to a hosted provider. Text entry assumes a US
 keyboard layout. Task completion is model-observed and should be reviewed by
 the owner; arbitrary background mouse/keyboard actions are not enabled.

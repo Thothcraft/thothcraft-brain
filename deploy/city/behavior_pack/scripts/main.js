@@ -1,4 +1,5 @@
-import {world,system,ScriptEventSource} from "@minecraft/server";
+import {syncCompanions,meet,landmark} from "./companions.js";
+import {world,system,ScriptEventSource,CommandPermissionLevel,CustomCommandStatus} from "@minecraft/server";
 import {CONFIG,createState,advance,stage,living,counts,report,applyDecision,recordVisit,recordInteraction,removeCitizen,citizenDialogue,applyExternal,routine} from "./civilization.js";
 const PROP="thoth.city.v1", TAG="tc_avatar", DAY=CONFIG.dayTicks;
 const anchors={
@@ -60,21 +61,40 @@ function syncAvatars(){let dim=world.getDimension("overworld"),ps=players(),exis
 function heartbeat(){try{
  if(!init())return;
  visitSync();stocksSync();syncAvatars();
+ try{syncCompanions(world.getDimension("overworld"),players(),safeBlock)}catch(e){warn("companions: "+e)}
  tick+=100;state.elapsedTicks=tick;
  if(tick>=DAY){tick-=DAY;state.elapsedTicks=tick;advance(state);stocksSync();save();cityReport()}
  else save();
 }catch(e){warn("heartbeat: "+e)}}
 system.runInterval(heartbeat,100);
 if(world.afterEvents.playerInteractWithEntity)world.afterEvents.playerInteractWithEntity.subscribe(ev=>{
- try{if(!state||!ev.target.hasTag(TAG))return;let id=ev.target.getDynamicProperty("tc.id"),c=state.citizens.find(x=>x.id===id&&x.alive);if(!c)return;
+ try{if(meet(ev.player,ev.target))return;if(!state||!ev.target.hasTag(TAG))return;let id=ev.target.getDynamicProperty("tc.id"),c=state.citizens.find(x=>x.id===id&&x.alive);if(!c)return;
  let key=ev.player.id+"|"+id,now=system.currentTick;if(now-(lastTalk.get(key)??-999)<40)return;lastTalk.set(key,now);
  let v=recordInteraction(state,ev.player.name,c);if((v.contacts?.[c.id]??0)>1)ev.player.sendMessage("§7"+c.name+" recognizes you from previous conversations.");ev.player.sendMessage("§6"+c.name+"§r: "+citizenDialogue(state,c,ev.player.name));if(c.id==="THOTH"){if(state.thothTask)ev.player.sendMessage("§7Thoth is currently: "+state.thothTask);if(state.governorAddress)ev.player.sendMessage("§6Thoth§r: "+state.governorAddress);ev.player.sendMessage("§7You are our honored visitor. Previous game visits: "+v.visits+". Guest residence: X 147, Z 203.");}save();
  }catch(e){warn("dialogue: "+e)}
 });
-// Player chat is forwarded to the bridge ([TC_CHAT]), which relays it to Thoth's
-// unified conversation and tells the reply back in-world. Chat is never cancelled.
-if(world.beforeEvents.chatSend)world.beforeEvents.chatSend.subscribe(ev=>{
- try{let t=(ev.message||"").trim();if(!t||t.length>400)return;console.warn("[TC_CHAT]"+JSON.stringify({player:ev.sender?.name??"unknown",text:t}))}catch{}
+// Only an explicit command asks the public city guide. Never transmit ordinary chat.
+function forwardChat(player,text){
+ if(!player||player.typeId!=="minecraft:player")return;
+ const t=String(text||"").trim();
+ if(!t || t.length>400)return;
+ if(t==="mute"||t==="unmute"){
+   player.setDynamicProperty("tc.dream.muted",t==="mute");
+   player.sendMessage("Dream reminders "+(t==="mute"?"off":"on"));
+   return;
+ }
+ const now=system.currentTick;
+ if(now-(lastTalk.get(player.id)??-500)<100)return;
+ lastTalk.set(player.id,now);
+ console.warn("[TC_CHAT]"+JSON.stringify({player:player.name,text:"Near "+landmark(player.location)+": "+t}));
+}
+system.beforeEvents.startup.subscribe(ev=>{
+ try{
+  ev.customCommandRegistry.registerCommand(
+   {name:"thoth:ask",description:"Talk to Thoth",permissionLevel:CommandPermissionLevel.Any,cheatsRequired:false,
+    mandatoryParameters:[{name:"text",type:"String"}]},
+   (origin,msg)=>{const p=origin?.sourceEntity;system.run(()=>forwardChat(p,msg));return{status:CustomCommandStatus.Success}});
+ }catch(e){warn("custom command: "+e)}
 });
 world.afterEvents.entityDie.subscribe(ev=>{try{if(!state)return;let c=state.citizens.find(x=>x.alive&&x.avatarId===ev.deadEntity.id);if(!c)return;if(c.id==="THOTH"){c.avatar=false;c.avatarId=null;warn("Governor avatar will be restored; logical governor remains.")}else removeCitizen(state,c.id,"in-game death");save()}catch(e){warn("death event: "+e)}});
 system.afterEvents.scriptEventReceive.subscribe(ev=>{
@@ -82,6 +102,7 @@ system.afterEvents.scriptEventReceive.subscribe(ev=>{
  if(ev.id==="thoth:status"){if(ev.sourceEntity?.typeId==="minecraft:player"&&state){let r=report(state);ev.sourceEntity.sendMessage("Day "+r.day+" | Population "+r.population+" | Food "+r.food+" | Treasury "+r.treasury+" | Knowledge "+r.knowledge)}else if(ev.sourceType===ScriptEventSource.Server)cityReport();return}
  if(ev.sourceType!==ScriptEventSource.Server){warn("Ignored unauthorized non-console policy event.");return}
  if(!state){cityReport();return}
+ if(ev.id==="thoth:reply"){try{const m=JSON.parse(ev.message);if(typeof m.text==="string"&&m.text.length<=300)players().find(p=>p.name===m.player)?.sendMessage("§6Thoth§r · "+m.text)}catch(e){warn("reply: "+e)}return}
  if(ev.id==="thoth:address"){try{let payload=JSON.parse(ev.message);if(typeof payload.text!=="string"||payload.text.length<1||payload.text.length>400||/[\x00-\x1f]/.test(payload.text))throw new Error("invalid address");state.governorAddress=payload.text;save();console.warn("[TC_ADDRESS]"+JSON.stringify({ok:true}));cityReport()}catch(e){warn("address: "+e)}return}
  if(ev.id==="thoth:task"){try{let p=JSON.parse(ev.message);if(typeof p.text!=="string"||p.text.length<1||p.text.length>120||/[\x00-\x1f]/.test(p.text))throw new Error("invalid task");state.thothTask=p.text;let e=thothEntity();if(e)e.nameTag=label(state.citizens.find(c=>c.id==="THOTH"));save();console.warn("[TC_TASK]"+JSON.stringify({ok:true}));cityReport()}catch(e){warn("task: "+e)}return}
  if(ev.id==="thoth:decision"){try{let p=JSON.parse(ev.message);if(!/^P[0-9]+$/.test(p.id)||!["approve","reject"].includes(p.decision))throw new Error("invalid policy decision");

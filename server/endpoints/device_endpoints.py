@@ -810,6 +810,8 @@ async def start_device_pairing(
             token_authorizes_existing_device = token_user.userId == existing_device.userId
 
         if not token_authorizes_existing_device:
+            if existing_device.device_type == "edge-brain":
+                raise HTTPException(403, "Re-enroll this Brain from its existing owner account")
             recovery_cutoff = now - timedelta(seconds=DEVICE_ONLINE_TIMEOUT_SECONDS)
             last_seen = existing_device.last_seen
             # Postgres TIMESTAMPTZ columns return tz-aware datetimes while
@@ -930,6 +932,8 @@ async def device_pairing_status(
         "token_type": "bearer",
         "device_id": pairing.device_uuid,
         "device_name": device.device_name,
+        **({"google_binding":json.loads(pairing.hardware_info or "{}").get("google_binding")}
+           if pairing.device_type == "edge-brain" else {}),
         "user": {"user_id": user.userId, "username": user.username, "email": user.email},
     }
 
@@ -947,11 +951,13 @@ async def claim_device_pairing(
         DevicePairing.code_hash == _pairing_hash(request.code),
         DevicePairing.status == "pending",
         DevicePairing.expires_at > now,
-    ).first()
+    ).with_for_update().first()
     if not pairing:
         raise HTTPException(status_code=404, detail="Pairing code is invalid or expired")
 
     device = db.query(Device).filter(Device.device_uuid == pairing.device_uuid).first()
+    if device and device.userId != current_user.userId and "edge-brain" in (device.device_type, pairing.device_type):
+        raise HTTPException(403, "Remove the Brain from its previous account before pairing")
     # Enforce the plan device limit when this claim would add a NEW device to
     # the account. Re-claiming a device the user already owns is a no-op.
     if not device or device.userId != current_user.userId:
@@ -980,6 +986,14 @@ async def claim_device_pairing(
     else:
         device.approved = True
         device.device_name = device.device_name or pairing.device_name
+    if pairing.device_type == "edge-brain":
+        subject = getattr(current_user, "google_subject", None)
+        if not isinstance(subject, str) or not subject or len(subject) > 255:
+            raise HTTPException(403, "Sign in again with Google to pair this Brain")
+        # Only this short-lived, secret-authenticated pairing record carries the binding.
+        # Never trust a binding supplied by a device during pairing/start.
+        pairing.hardware_info = json.dumps({"google_binding":hashlib.sha256(
+            ("thothcraft-owner-v1:" + subject).encode()).hexdigest()})
     pairing.user_id = current_user.userId
     pairing.status = "claimed"
     pairing.claimed_at = now

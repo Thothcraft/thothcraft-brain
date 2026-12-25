@@ -1,3 +1,4 @@
+from . import health
 import asyncio
 import json
 import time
@@ -96,9 +97,11 @@ async def observe(body: Observation, rt=permission("thoth:observe")):
 
 
 @router.post("/turns")
-async def submit(body: Turn, rt=chat):
+async def submit(body: Turn, rt=chat, user=Depends(get_current_user)):
     rt.last_source = body.source.split(":")[0]
-    return rt.conversation.submit(body)
+    from .live_reference import reference
+    evidence = await reference(rt, body.text, user) if body.include_context and body.source != "minecraft" else {}
+    return rt.conversation.submit(body, evidence=evidence)
 
 
 @router.get("/events")
@@ -138,8 +141,10 @@ class VoiceOpen(BaseModel):
 
 
 @router.post("/voice/session")
-async def open_voice(body: VoiceOpen, rt=chat):
-    return voice.issue(rt, body.source)
+async def open_voice(body: VoiceOpen, rt=chat, user=Depends(get_current_user)):
+    from .live_reference import allows
+    permitted = tuple(scope for scope in ("thoth:read","timeline:read") if allows(user,scope))
+    return voice.issue(rt, body.source, permitted)
 
 
 @router.websocket("/voice/stream")
@@ -178,12 +183,12 @@ class TaskCreate(BaseModel):
     text: str | None = Field(None, max_length=8000)
     title: str | None = Field(None, max_length=200)
     source: str = Field("desktop", max_length=96)
-    autostart: bool = True
+    autostart: Literal[False] = False
     blocks: list[dict] | None = None
 
 
 class TaskControl(BaseModel):
-    action: Literal["pause", "resume", "stop", "retry", "augment", "answer", "approve", "launch", "modify"]
+    action: Literal["replan", "confirm_android", "pause", "resume", "stop", "retry", "augment", "answer", "approve", "launch", "modify"]
     text: str = Field("", max_length=8000)
     step: str | None = Field(None, max_length=200)
     approve: bool | None = None
@@ -198,21 +203,31 @@ async def templates(rt=read):
 
 @router.get("/tasks")
 async def tasks(rt=read):
-    items = rt.tasks.list() + rt.tasks.local_runs()
+    items = rt.tasks.inbox() + [dict(t, inbox="history") for t in rt.tasks.local_runs()]
     items.sort(key=lambda t: t.get("created") or 0, reverse=True)
-    return {"tasks": items[:40]}
+    return {"tasks": items}
 
 
 @router.post("/tasks")
 async def create_task(body: TaskCreate, rt=permission("thoth:delegate")):
-    from .tasks import plan
+    from .tasks import plan_blocks
     template, params, title = body.template, body.params, body.title
-    if not template:
+    if not template and not body.blocks:
         if not body.text:
             raise HTTPException(422, "Pick a template or describe the task")
-        planned = await asyncio.to_thread(plan, body.text)
-        template, params, title = planned["template"], planned["params"], title or planned["title"]
+        planned = await asyncio.to_thread(plan_blocks, body.text)
+        if planned["mode"] != "task":
+            raise HTTPException(422, "Describe a supported task and its target device")
+        return rt.tasks.create("composed", params, title or planned["title"], body.source,
+                               autostart=False, blocks=planned["blocks"])
     if body.blocks:
+        from .tasks import TEMPLATES
+        if len(body.blocks) > 8 or any(
+            not isinstance(b.get("template"), str) or b["template"] not in TEMPLATES
+            or not isinstance(b.get("params", {}), dict)
+            or not all(isinstance(v, str) for v in b.get("params", {}).values()) for b in body.blocks
+        ):
+            raise HTTPException(422, "Invalid task blocks")
         return rt.tasks.create("composed", params, title, body.source,
                                autostart=body.autostart, blocks=body.blocks)
     return rt.tasks.create(template, params, title, body.source, autostart=body.autostart)
@@ -221,19 +236,71 @@ async def create_task(body: TaskCreate, rt=permission("thoth:delegate")):
 class ChatRequest(BaseModel):
     text: str = Field(min_length=1, max_length=8000)
     source: str = Field("desktop", max_length=96)
-    autostart: bool = False
+    turn_id: str = Field(default_factory=lambda: uuid.uuid4().hex, pattern=r"^[a-zA-Z0-9._:-]{1,100}$")
+    autostart: Literal[False] = False
+
+
+@router.get("/chat")
+async def history(rt=read):
+    return {"thread_id": "main", "turns": rt.store.turns(100)}
 
 
 @router.post("/chat")
-async def chat(body: ChatRequest, rt=permission("thoth:delegate")):
-    # Fast reply for conversation; approval-gated task graph for requests to act.
+async def chat(body: ChatRequest, rt=permission("thoth:delegate"), user=Depends(get_current_user)):
+    import hashlib
     from .tasks import plan_blocks
-    planned = await asyncio.to_thread(plan_blocks, body.text)
-    if planned["mode"] == "reply":
-        return {"mode": "reply", "reply": planned["reply"]}
-    task = rt.tasks.create("composed", {}, planned["title"], body.source,
-                           autostart=body.autostart, blocks=planned["blocks"])
-    return {"mode": "task", "task": task}
+    if body.source == "minecraft":
+        raise HTTPException(403, "Shared-world messages cannot enter the private owner thread")
+    question = body.text.strip()
+    if not question:
+        raise HTTPException(422, "Empty message")
+    digest = hashlib.sha256(("chat:" + question).encode()).hexdigest()
+    db = rt.store.db
+    async with rt.conversation.lock:
+        old = db.execute("SELECT digest,answer,task_id FROM turns LEFT JOIN turn_tasks "
+                         "ON turns.id=turn_tasks.turn_id WHERE turns.id=?", (body.turn_id,)).fetchone()
+        if old:
+            if old["digest"] != digest:
+                raise HTTPException(409, "Message ID already used")
+            if old["task_id"]:
+                return {"mode": "task", "task": rt.tasks.task(old["task_id"]), "reply": old["answer"]}
+            return {"mode": "reply", "reply": old["answer"]}
+        prior = [{"question": t["question"][:500], "answer": t["answer"][:800]}
+                 for t in rt.store.turns(8) if t["status"] == "done"] if rt.store.persona().memory_read else []
+        if rt.store.persona().memory_read:
+            situation = rt.store.context().current_situation
+            if situation:
+                prior.append({"context":str(situation)[:650]})
+        started = time.monotonic()
+        from .live_reference import reference, QUESTION, status_reply
+        live = await reference(rt, question, user)
+        if live and QUESTION.match(question):
+            # This path only answers. Retrieved titles and labels cannot become task parameters.
+            from .dispatch import route
+            direct = status_reply(question, live)
+            answer = {"reply":direct} if direct else await asyncio.to_thread(route, question, [{"current_records": live}])
+            planned = {"mode":"reply","reply":answer.get("reply") or "I couldn't answer from the current records."}
+        else:
+            planned = await asyncio.to_thread(plan_blocks, question, prior)
+        if planned["mode"] == "reply":
+            answer = planned["reply"].strip()
+            if not answer:
+                raise HTTPException(503, "Empty model response")
+            db.execute("INSERT INTO turns VALUES(?,?,?,?,?,?,?)",
+                       (body.turn_id, body.source, question, answer, "done", time.time(), digest))
+            result = {"mode": "reply", "reply": answer}
+        else:
+            task = rt.tasks.create("composed", {}, planned["title"], body.source, autostart=False,
+                                   blocks=planned["blocks"], chat_turn=(body.turn_id, question, digest))
+            result = {"mode": "task", "task": task, "reply": "Ready for review: " + task["title"]}
+        rt.events.emit("turn.done", body.turn_id, body.source, text=result["reply"],
+                       duration_ms=round(1000 * (time.monotonic() - started)))
+        return result
+
+
+@router.get("/dashboard")
+async def dashboard(rt=owner):
+    return health.snapshot(rt)
 
 
 @router.get("/tasks/{task_id}")
@@ -248,29 +315,73 @@ async def control_task(task_id: str, body: TaskControl, rt=permission("thoth:del
 
 class GoogleCode(BaseModel):
     code: str = Field(min_length=4, max_length=2048)
+    state: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class AccountAction(BaseModel):
+    collection: str = Field("files",max_length=30)
+    action: Literal["select","remove","start","poll","resources"]
+    account: str = Field("",max_length=320)
+    state: str = Field("",max_length=64)
 
 
 @router.get("/integrations")
-async def integrations(rt=read):
-    from . import google
-    return {"google": {"connected": bool(google.account(rt.store)), "account": google.account(rt.store)}}
+async def integrations(rt=owner):
+    from .integrations import catalog
+    return catalog(rt.store)
 
 
 @router.post("/integrations/google/start")
-async def google_start(rt=owner):
+async def google_start(rt=owner, port: int=53682):
     from . import google
     state = uuid.uuid4().hex
-    rt.store.put("google_state", state)
-    return {"auth_url": google.auth_url(state), "redirect_uri": google.REDIRECT, "state": state}
+    if not google.CLIENT_ID:
+        raise HTTPException(409, "Configure the Thothcraft desktop OAuth client on your Brain first")
+    if not 1024 <= port <= 65535:
+        raise HTTPException(400, "Invalid local callback port")
+    redirect=f"http://127.0.0.1:{port}/"
+    verifier = google.new_verifier()
+    # Independent authorizations allow phone and desktop to link different
+    # accounts concurrently. The verifier never leaves the Brain for a client.
+    now = time.time()
+    pending = {k:v for k,v in rt.store.get("google_pending", {}).items() if v["expires"] > now}
+    while len(pending) >= 8:
+        del pending[min(pending, key=lambda key: pending[key]["expires"])]
+    pending[state] = {"expires":now+600, "redirect":redirect, "verifier":verifier}
+    rt.store.put("google_pending", pending)
+    return {"auth_url": google.auth_url(state,redirect,verifier), "redirect_uri": redirect, "state": state}
 
 
 @router.post("/integrations/google/code")
 async def google_code(body: GoogleCode, rt=owner):
-    from . import google
+    from . import google, integrations
+    sessions = rt.store.get("google_pending", {})
+    pending = sessions.pop(body.state, None)
+    if not pending or pending["expires"] <= time.time():
+        raise HTTPException(400, "Invalid or expired authorization")
+    rt.store.put("google_pending", sessions)
     try:
-        email = await asyncio.to_thread(google.exchange, rt.store, body.code)
-    except Exception as exc:
-        raise HTTPException(400, f"Google sign-in failed: {type(exc).__name__}")
+        token = await asyncio.to_thread(google.exchange, body.code, pending["redirect"], pending["verifier"])
+    except Exception:
+        raise HTTPException(400, "Google sign-in failed") from None
+    email = token["email"]
+    integrations.select(rt.store,"google",email,token=token)
     rt.events.emit("integration.connected", service="google", account=email)
     rt.tasks.integration_ready("google")
     return {"connected": True, "account": email}
+
+
+@router.post("/integrations/{provider}")
+async def integration_action(provider: Literal["google","obsidian","github","microsoft","overleaf"],
+                             body: AccountAction, rt=owner):
+    from . import integrations as connectors
+    import httpx
+    try:
+        if body.action in ("start","poll"):
+            return await connectors.exchange_device(rt.store,provider,None if body.action=="start" else body.state)
+        if body.action=="resources":
+            return {"items":await connectors.resources(rt.store,provider,body.collection,body.account)}
+        connectors.select(rt.store,provider,body.account,remove=body.action=="remove")
+        return connectors.catalog(rt.store)
+    except (httpx.HTTPError, KeyError, ValueError, OSError):
+        raise HTTPException(502,"Connection unavailable. Check access and reconnect.") from None

@@ -24,6 +24,7 @@ class Runtime:
         self.tickets = {}
         self.sessions = {}
         self.worker = None
+        self.map_job = None
         self.state = "starting"
         self.generation = 0
         self.question_jobs = set()
@@ -90,12 +91,16 @@ class Runtime:
         tasks = [*self.conversation.active.values(), *self.scheduler.jobs, *self.question_jobs]
         if self.worker:
             tasks.append(self.worker)
+        if self.map_job:
+            tasks.append(self.map_job)
         if getattr(self, "city_watch", None):
             tasks.append(self.city_watch)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await self.tasks.close()
+        from .desktop import workflow
+        await workflow.close()
         self.store.db.close()
 
 

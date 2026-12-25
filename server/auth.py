@@ -167,7 +167,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         logging.error(f"[Auth] Error type: {type(e).__name__}", exc_info=True)
         return False
 
-def create_session_token(user: User) -> str:
+def create_session_token(user: User, google_subject: str | None = None) -> str:
     """Create a browser-session token for the HttpOnly cookie domain."""
     return create_access_token(
         data={
@@ -175,6 +175,7 @@ def create_session_token(user: User) -> str:
             "username": user.username,
             "role": user.role,
             "typ": "session",
+            **({"google_subject":google_subject} if google_subject else {}),
         },
         expires_delta=timedelta(days=SESSION_EXPIRE_DAYS),
         domain="session",
@@ -411,7 +412,14 @@ def get_current_user(
             claims = verify_firebase_token(token)
             if not claims:
                 raise credentials_exception
-            user = resolve_firebase_user(db, claims)
+            from server.firebase_auth import google_subject, resolve_edge_owner
+            if os.getenv("BRAIN_PROFILE") == "edge":
+                user = resolve_edge_owner(db, claims)
+                if user is None:
+                    raise credentials_exception
+            else:
+                user = resolve_firebase_user(db, claims)
+            user.google_subject = google_subject(claims)
             user.auth_scopes = None
             return user
 
@@ -460,6 +468,7 @@ def get_current_user(
         # None = unconstrained user token (full access, backwards compatible).
         try:
             user.auth_scopes = payload.get("scopes")
+            user.google_subject = payload.get("google_subject")
         except Exception:
             pass
         return user

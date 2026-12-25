@@ -1,0 +1,8 @@
+[Unit]
+Description=Forward the private Brain network to the conversation service
+Requires=thothcraft-chat.service
+After=thothcraft-chat.service
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:11435
+NoNewPrivileges=true
+UMask=0077

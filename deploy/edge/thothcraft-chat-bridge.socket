@@ -1,0 +1,7 @@
+[Unit]
+Description=Thothcraft Docker bridge for local conversation
+[Socket]
+ListenStream=172.19.0.1:11435
+FreeBind=true
+[Install]
+WantedBy=sockets.target

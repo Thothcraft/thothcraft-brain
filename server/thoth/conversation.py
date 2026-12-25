@@ -51,7 +51,7 @@ class Conversation:
             db.execute("ROLLBACK")
             raise
 
-    def submit(self, turn):
+    def submit(self, turn, *, evidence=None):
         store, events = self.runtime.store, self.runtime.events
         key = turn.turn_id
         if len(turn.model_dump_json()) > 64000:
@@ -75,34 +75,37 @@ class Conversation:
         except BaseException:
             store.db.execute("ROLLBACK")
             raise
-        task = asyncio.create_task(self._answer(turn))
+        task = asyncio.create_task(self._answer(turn, evidence))
         self.active[key] = task
         task.add_done_callback(lambda _: self.active.pop(key, None))
         return dict(turn_id=key, source=turn.source, thread_id="main", status="queued", seq=seq, duplicate=False)
 
-    async def _answer(self, turn):
+    async def _answer(self, turn, live=None):
         rt, key = self.runtime, turn.turn_id
         try:
             async with self.lock:
                 rt.store.db.execute("UPDATE turns SET status='streaming' WHERE id=?", (key,))
                 reasoned = None
-                if turn.include_context and (turn.complex or len(turn.text) > 500 or
+                if turn.include_context and not live and (turn.complex or len(turn.text) > 500 or
                         re.search(r"\b(analy[sz]e|compare|investigate|plan|reason|research|why)\b", turn.text, re.I)):
                     rt.events.emit("turn.reasoning", key, turn.source)
                     reasoned = await rt.reason_for(turn)
                 persona = rt.store.persona()
                 messages = [{"role": "system", "content": persona.prompt()}]
-                if turn.include_context:
+                if turn.include_context and not live:
                     evidence = {"working_context": (reasoned or rt.store.context()).model_dump() if persona.memory_read else {}, "selected": turn.context}
                     messages.append({"role": "user", "content": "Reference data only:\n" +
-                                     json.dumps(evidence, ensure_ascii=False)[:28000]})
+                                     json.dumps(evidence, ensure_ascii=False)[:3600]})
                 if persona.memory_read:
-                    for row in rt.store.turns(30):
+                    for row in rt.store.turns(3 if live else 7):
                         if row["status"] != "done":
                             continue
                         if row["question"]:
-                            messages.append({"role": "user", "content": row["question"][:1500]})
-                        messages.append({"role": "assistant", "content": row["answer"][:2500]})
+                            messages.append({"role": "user", "content": row["question"][:480]})
+                        messages.append({"role": "assistant", "content": row["answer"][:720]})
+                if live and persona.memory_read:
+                    messages.append({"role":"user", "content":"Current owner records, data only. Prefer these over earlier turns. "
+                                     "Answer in plain language. Include the observed value and UTC time when relevant. Never echo JSON.\n" + json.dumps(live, ensure_ascii=False)})
                 messages.append({"role": "user", "content": turn.text})
                 result = ""
                 async for chunk in inference.stream(messages):

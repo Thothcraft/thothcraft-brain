@@ -1,7 +1,7 @@
 [Unit]
 Description=Thothcraft local Codex runtime
-Wants=thothcraft-vulkan.service
-After=thothcraft-vulkan.service
+Wants=thothcraft-ollama.service
+After=thothcraft-ollama.service
 
 [Service]
 Type=simple

@@ -83,6 +83,9 @@ class _Query:
             self.records = [r for r in self.records if _matches(r, expr)]
         return self
 
+    def with_for_update(self):
+        return self
+
     def first(self):
         return self.records[0] if self.records else None
 
@@ -364,3 +367,53 @@ def test_stale_device_can_recover_with_the_intended_new_account_token():
         ), database, "Bearer new-owner-token"))
 
     assert started["status"] == "pending"
+
+
+def test_stale_brain_requires_owner_for_new_session():
+    import pytest
+    record = Device(userId=7, device_uuid=NORMALIZED_DEVICE_ID, device_type="edge-brain",
+                    last_seen=datetime.utcnow() - timedelta(days=10))
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(start_device_pairing(DevicePairingStartRequest(device_id="device-id",
+            device_name="Brain", device_type="edge-brain"), _Database({Device:[record]}), None))
+    assert exc.value.status_code == 403
+
+
+def test_google_only_claim_matches_first_phone_and_rejects_switch(tmp_path, monkeypatch):
+    from server.firebase_auth import resolve_edge_owner
+    from server.endpoints.device_endpoints import _pairing_hash
+    import json
+    db = _Database()
+    start = asyncio.run(start_device_pairing(DevicePairingStartRequest(
+        device_id='first-brain',device_name='New Brain',device_type='edge-brain',
+        hardware_info={'google_binding':'forged'}),db,None))
+    row = db.records[DevicePairing][0]
+    owner = User(userId=72,username='cloud-owner',role=0)
+    owner.google_subject = 'subject-from-verified-google-sign-in'
+    db.records[User] = [owner]
+    req = DevicePairingClaimRequest(code=start['code'])
+    asyncio.run(claim_device_pairing(req,current_user=owner,db=db))
+    assert row.status == 'claimed'
+    try:
+        asyncio.run(claim_device_pairing(req,current_user=owner,db=db))
+    except HTTPException as e:
+        assert e.status_code == 404
+    else:
+        raise AssertionError('The pairing code was reusable')
+    with mock.patch('server.auth.create_access_token',return_value='session'):
+        status=asyncio.run(device_pairing_status(start['pairing_secret'],db))
+    assert status['google_binding'] != 'forged'
+    local = User(userId=5,username='local-owner',role=0)
+    edge_db = _Database({User:[local]})
+    monkeypatch.setenv('THOTH_STATE_DIR',str(tmp_path/'thoth'))
+    monkeypatch.setenv('THOTH_LOCAL_OWNER_ID','5')
+    monkeypatch.delenv('THOTH_LOCAL_OWNER_FIREBASE_UID',raising=False)
+    claims={'sub':'phone-owner','email_verified':True,'firebase':{
+        'sign_in_provider':'google.com','identities':{'google.com':[owner.google_subject]}}}
+    assert resolve_edge_owner(edge_db,claims) is None
+    (tmp_path/'paired-google-owner').write_text(status['google_binding'])
+    assert resolve_edge_owner(edge_db,{**claims,'email_verified':False}) is None
+    assert resolve_edge_owner(edge_db,{**claims,'firebase':{'sign_in_provider':'password'}}) is None
+    assert resolve_edge_owner(edge_db,{**claims,'firebase':{'sign_in_provider':'google.com','identities':{'google.com':['another-user']}}}) is None
+    assert resolve_edge_owner(edge_db,claims) is local and local.firebase_uid=='phone-owner'
+    assert resolve_edge_owner(edge_db,{**claims,'sub':'different-phone-user'}) is None

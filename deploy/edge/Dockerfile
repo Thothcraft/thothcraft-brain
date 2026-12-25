@@ -6,6 +6,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
     && rm -rf /var/lib/apt/lists/*
 COPY deploy/edge/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
+# Keep openJiuwen's dependency graph separate from the serving API.
+RUN python -m venv /opt/jiuwen && /opt/jiuwen/bin/pip install --no-cache-dir openjiuwen==0.1.23.post1
 RUN useradd --system --uid 10001 --create-home thothcraft && install -d -o thothcraft -g thothcraft /data
 COPY server/ ./server/
 COPY aiagent/ ./aiagent/

@@ -68,7 +68,9 @@ async def test_observe_act_observe_and_finish():
         seen.append((goal, list(history), image))
         return next(decisions)
 
-    result = await desktop.run(7, 'open calculator', lambda _: None, planner=model,
+    async def verify(goal, image):
+        return "Calculator title visible"
+    result = await desktop.run(7, 'open calculator', lambda _: None, planner=model, verifier=verify,
                                source=screen, settle=0)
     assert result['status'] == 'done'
     assert len(seen) == 2 and seen[1][1]
@@ -109,3 +111,21 @@ async def test_local_model_only(monkeypatch):
     monkeypatch.setenv('THOTH_VISION_MODEL', 'test')
     with pytest.raises(ValueError, match='local'):
         await desktop.decide('test goal', [], jpeg())
+
+
+@pytest.mark.asyncio
+async def test_false_gui_success_needs_owner_review():
+    async def claim(*args):
+        return desktop.Action(action='done', reason='I think it worked')
+    async def reject(*args):
+        return ''
+    result = await desktop.run(7, 'open calculator', lambda _: None, planner=claim,
+                               verifier=reject, source=FakeScreen())
+    assert result['status'] == 'waiting' and result['kind'] == 'approve'
+
+
+def test_click_schema_requires_coordinates():
+    click=next(item for item in desktop.action_schema()['anyOf']
+               if item['properties']['action']['enum']==['click'])
+    assert {'x','y'} <= set(click['required'])
+    assert click['properties']['x']['maximum']==1

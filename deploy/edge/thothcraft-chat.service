@@ -1,0 +1,23 @@
+[Unit]
+Description=Thothcraft local conversations and planning
+After=network.target
+
+[Service]
+EnvironmentFile=%h/.config/thothcraft/inference.env
+UnsetEnvironment=THOTH_CODEX_TOKEN THOTH_TIMELINE_INGEST_KEY
+Environment=OLLAMA_HOST=127.0.0.1:11435
+Environment=OLLAMA_CONTEXT_LENGTH=8192
+Environment=OLLAMA_KEEP_ALIVE=30m
+Environment=OLLAMA_MAX_LOADED_MODELS=1
+Environment=OLLAMA_NUM_PARALLEL=2
+Environment=OLLAMA_VULKAN=0
+Environment=ROCR_VISIBLE_DEVICES=-1
+Environment=CUDA_VISIBLE_DEVICES=-1
+ExecStart=/usr/bin/env ${THOTH_OLLAMA_BIN} serve
+MemoryMax=8G
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+[Install]
+WantedBy=default.target

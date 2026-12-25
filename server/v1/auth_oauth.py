@@ -326,8 +326,9 @@ def google_web_signin(
         except Exception:
             raise HTTPException(400, "google sign-in failed verification")
         email = str(claims.get("email") or "").strip().lower()
-        if not email:
-            raise HTTPException(400, "google account has no email")
+        google_sub = str(claims.get("sub") or "")
+        if not email or claims.get("email_verified") is not True or not google_sub:
+            raise HTTPException(400, "A verified Google account is required")
 
         user = db.query(User).filter(User.email == email).first()
         if user is None:
@@ -357,13 +358,14 @@ def google_web_signin(
                 "username": user.username,
                 "email": user.email,
                 "email_verified": bool(user.email_verified),
+                "google_subject": google_sub,
                 "role": user.role,
             },
             expires_delta=access_expires,
         )
         response.set_cookie(
             key=SESSION_COOKIE_NAME,
-            value=create_session_token(user),
+            value=create_session_token(user, google_subject=google_sub),
             max_age=SESSION_EXPIRE_DAYS * 24 * 3600,
             httponly=True,
             secure=SESSION_COOKIE_SECURE,

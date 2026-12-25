@@ -41,6 +41,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS revisions (revision INTEGER PRIMARY KEY, data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY, source TEXT, question TEXT,
             answer TEXT, status TEXT, created REAL, digest TEXT);
+        CREATE TABLE IF NOT EXISTS turn_tasks (turn_id TEXT PRIMARY KEY, task_id TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, stamp REAL,
             kind TEXT, turn_id TEXT, source TEXT, data TEXT);
         CREATE INDEX IF NOT EXISTS event_turn ON events(turn_id,seq);
@@ -84,7 +85,7 @@ class Store:
             raise
 
     def turns(self, limit=100, offset=0):
-        rows = self.db.execute("SELECT id AS turn_id,source,question,answer,status,created FROM turns "
+        rows = self.db.execute("SELECT id AS turn_id,source,question,answer,status,created, (SELECT task_id FROM turn_tasks WHERE turn_id=turns.id) AS task_id FROM turns "
                                "ORDER BY rowid DESC LIMIT ? OFFSET ?", (limit, offset))
         return [dict(row, thread_id="main") for row in rows][::-1]
 
