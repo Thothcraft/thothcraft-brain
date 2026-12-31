@@ -35,3 +35,4 @@ pandas>=2.0.0
 # same module instead (whispy_model_face.basis is preferred when present).
 # Shared expression evaluator used by server/automation.py.
 whispy @ git+https://github.com/Thothcraft/whispy@b270783c261383cbbd89969d5b8c4ba858bd3736#subdirectory=packages/whispy
+httpx>=0.27,<1

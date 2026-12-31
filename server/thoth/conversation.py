@@ -51,7 +51,7 @@ class Conversation:
             db.execute("ROLLBACK")
             raise
 
-    def submit(self, turn):
+    def submit(self, turn, *, owner_workspace=False):
         store, events = self.runtime.store, self.runtime.events
         key = turn.turn_id
         if len(turn.model_dump_json()) > 64000:
@@ -75,16 +75,36 @@ class Conversation:
         except BaseException:
             store.db.execute("ROLLBACK")
             raise
-        task = asyncio.create_task(self._answer(turn))
+        task = asyncio.create_task(self._answer(turn, owner_workspace))
         self.active[key] = task
         task.add_done_callback(lambda _: self.active.pop(key, None))
         return dict(turn_id=key, source=turn.source, thread_id="main", status="queued", seq=seq, duplicate=False)
 
-    async def _answer(self, turn):
+    async def _answer(self, turn, owner_workspace=False):
         rt, key = self.runtime, turn.turn_id
         try:
             async with self.lock:
                 rt.store.db.execute("UPDATE turns SET status='streaming' WHERE id=?", (key,))
+                if owner_workspace and turn.text.lower().startswith("run "):
+                    from .companion import launch
+                    task = launch(rt, turn.text[4:].strip(), turn.source)
+                    if task:
+                        answer = f"Ready to review {task['title']} in Tasks. Approve it there to start."
+                        rt.events.emit("turn.delta", key, turn.source, text=answer)
+                        self._finish(key, turn.source, "done", answer)
+                        return
+                if owner_workspace and turn.text.lower().startswith("/task "):
+                    from .tasks import plan_blocks
+                    plan = await asyncio.to_thread(plan_blocks, turn.text[6:].strip())
+                    if plan["mode"] == "reply":
+                        answer = plan["reply"]
+                    else:
+                        task = rt.tasks.create("composed", {}, plan["title"], turn.source,
+                                               autostart=False, blocks=plan["blocks"])
+                        answer = f"Review {task['title']} in Tasks to start execution."
+                    rt.events.emit("turn.delta", key, turn.source, text=answer)
+                    self._finish(key, turn.source, "done", answer)
+                    return
                 reasoned = None
                 if turn.include_context and (turn.complex or len(turn.text) > 500 or
                         re.search(r"\b(analy[sz]e|compare|investigate|plan|reason|research|why)\b", turn.text, re.I)):

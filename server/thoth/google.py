@@ -32,7 +32,7 @@ def auth_url(state):
         "scope": SCOPE, "access_type": "offline", "prompt": "consent", "state": state})
 
 
-def exchange(store, code):
+def exchange(code):
     with httpx.Client(timeout=30) as client:
         r = client.post("https://oauth2.googleapis.com/token", data={
             "code": code, "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
@@ -43,8 +43,7 @@ def exchange(store, code):
                            headers={"Authorization": "Bearer " + token["access_token"]}).json()
     token["expires_at"] = time.time() + token.get("expires_in", 3600) - 60
     token["email"] = about.get("user", {}).get("emailAddress", "")
-    store.put("google_token", token)
-    return token["email"]
+    return token
 
 
 def account(store):

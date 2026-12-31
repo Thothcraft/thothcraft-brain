@@ -30,6 +30,11 @@ ASK_RULE = ("If you need something only the owner can provide (a credential, a l
             "'ASK: <question>'. Do not guess credentials and do not open dialogs.")
 
 TEMPLATES = {
+    "room.switch": {
+        "title": "Switch a Room1 appliance", "summary": "Switch an enrolled Zigbee endpoint on or off and verify.",
+        "params": {"endpoint": "Enrolled IEEE address and endpoint", "power": "on or off"},
+        "steps": [{"id": "power", "kind": "room.switch", "title": "Turn {endpoint} {power}",
+                   "endpoint": "{endpoint}", "power": "{power}"}]},
     "desktop.task": {
         "title": "Operate Ubuntu desktop", "summary": "Watch the local screen and use pointer/keyboard for an approved GUI task.",
         "params": {"goal": "Specific desktop task"},
@@ -622,6 +627,9 @@ class Engine:
     # ---- step executors ----------------------------------------------------
     async def _run(self, task, step):
         spec, kind = step["spec"], step["kind"]
+        if kind == "room.switch":
+            from .companion import switch
+            return await switch(spec)
         if kind == "desktop":
             from . import desktop
             goal = spec["goal"]

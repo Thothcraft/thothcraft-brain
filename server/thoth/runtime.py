@@ -33,7 +33,8 @@ class Runtime:
         self.scheduler.recover()
         self.tasks.recover()
         self.worker = asyncio.create_task(self.loop())
-        from . import city
+        from . import city, companion
+        self.reminders = asyncio.create_task(companion.reminders(self))
         self.city_watch = asyncio.create_task(city.watch(self.tasks))
         self.trigger("startup")
 
@@ -88,6 +89,8 @@ class Runtime:
 
     async def close(self):
         tasks = [*self.conversation.active.values(), *self.scheduler.jobs, *self.question_jobs]
+        if getattr(self, "reminders", None):
+            tasks.append(self.reminders)
         if self.worker:
             tasks.append(self.worker)
         if getattr(self, "city_watch", None):
