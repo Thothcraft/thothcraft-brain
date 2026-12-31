@@ -897,7 +897,8 @@ def to_mermaid(task):
     for name, members in groups.items():
         pad = "    "
         if multi:
-            lines.append(f'  subgraph {re.sub(r"\W", "_", name)}["{name}"]')
+            group_id = re.sub(r"\W", "_", name)
+            lines.append(f'  subgraph {group_id}["{name}"]')
         else:
             pad = "  "
         for s in members:
