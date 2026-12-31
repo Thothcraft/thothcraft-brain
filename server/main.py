@@ -16,7 +16,7 @@ from server.routes import router
 from server.v1 import router as v1_router
 from server.v1.app_compat import root_router as app_compat_root_router
 from server.services import start_scheduler
-from server.logging_config import setup_logging, get_logger, log_performance, log_request_details
+from server.logging_config import setup_logging, get_logger
 from server.utils.logging_utils import (
     log_request_start, 
     log_response,

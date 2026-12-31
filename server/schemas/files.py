@@ -1,7 +1,7 @@
 """Pydantic models for file and device management."""
 
 from pydantic import BaseModel, Field, HttpUrl
-from typing import Optional, List, Dict, Any, BinaryIO
+from typing import Optional, List, Dict, Any
 from datetime import datetime
 from enum import Enum
 

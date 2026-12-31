@@ -32,7 +32,7 @@ from server.utils.error_handler import (
     APIError, handle_api_error, file_error, validation_error, 
     not_found_error, ErrorCode
 )
-from .models import FileUploadSimpleRequest, FileUploadResponse, PaginatedResponse
+from .models import FileUploadSimpleRequest, FileUploadResponse
 
 router = APIRouter(prefix="/file", tags=["files"])
 SIMPLE_UPLOAD_MAX_BYTES = int(os.getenv("SIMPLE_UPLOAD_MAX_BYTES", str(250 * 1024 * 1024)))
@@ -1793,7 +1793,7 @@ async def get_file_metadata(
                 log_error(f"Failed to download file for metadata: {e}")
         
         # Detect file type
-        from server.file_type_detector import detect_file_type, create_brain_metadata
+        from server.file_type_detector import detect_file_type
         
         metadata_response = {
             "file_id": file.fileId,
