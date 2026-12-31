@@ -124,3 +124,70 @@ async def test_google_grant_bound_to_starting_device(tmp_path, monkeypatch):
     with pytest.raises(HTTPException):
         await call(rt, "google_finish", url=result)
     await rt.close()
+
+
+@pytest.mark.asyncio
+async def test_browser_brief_requires_explicit_page_share_and_approval(tmp_path, monkeypatch):
+    from pathlib import Path
+    from server.thoth import inference
+
+    async def fake(messages):
+        assert "example page" in messages[1]["content"]
+        yield "A concise summary."
+
+    monkeypatch.setattr(inference, "stream", fake)
+    rt = Runtime(1, tmp_path)
+    key = "chrometest"
+    await call(rt, "sync", key, kind="chrome", name="Browser")
+    lesson = dict(name="Read later", blocks=[
+        dict(template="browser.brief", params={"title": "../../Brief"}),
+        dict(template="device.alerts", params={"alerts": "off"})])
+    plan = await call(rt, "preview", key, **lesson)
+    await call(rt, "save", key, **lesson, digest=plan["digest"])
+    with pytest.raises(HTTPException):
+        await call(rt, "run", key, name=lesson["name"])
+    result = await call(rt, "run", key, name=lesson["name"],
+                        page={"title":"Sample", "text":"example page"})
+    task_id = result["task"]
+    assert not list(tmp_path.rglob("*.md"))
+    rt.tasks.control(task_id, "launch")
+    await rt.tasks.workers[task_id]
+    task = rt.tasks.task(task_id)
+    assert task["status"] == "done"
+    path = Path(task["steps"][2]["verified"])
+    assert path.parent == tmp_path / "1" / "Research"
+    assert "A concise summary" in path.read_text()
+    assert rt.store.get("shared-page." + task_id) is None
+    assert not rt.store.get("companions")[key]["alerts"]
+    await rt.close()
+
+
+@pytest.mark.asyncio
+async def test_drive_worker_refresh_respects_newer_login(tmp_path, monkeypatch):
+    from server.thoth import tasks, google
+    import threading
+    import asyncio
+
+    rt = Runtime(1, tmp_path)
+    monkeypatch.setattr(tasks, "TASKS_LOCAL", str(tmp_path))
+    token = {"refresh_token": "original", "email": "me@example.org"}
+    rt.store.put("google_token", token)
+    client = google.httpx.Client
+    monkeypatch.setattr(google.httpx, "Client", lambda **kwargs: client(trust_env=False, **kwargs))
+    main_thread = threading.get_ident()
+    loop = asyncio.get_running_loop()
+
+    def worker(spec, host, drive):
+        assert threading.get_ident() != main_thread
+        drive.token["access_token"] = "fresh"
+        if spec.get("replace"):
+            loop.call_soon_threadsafe(rt.store.put, "google_token", {"refresh_token": "newer"})
+        return {"status": "done"}
+
+    monkeypatch.setattr(rt.tasks, "_docs_create", worker)
+    for replace in [False, True]:
+        rt.store.put("google_token", token)
+        await rt.tasks._run({"id": "test"}, {"kind": "docs.create", "spec": {"replace": replace}})
+        current = rt.store.get("google_token")
+        assert current == ({"refresh_token": "newer"} if replace else dict(token, access_token="fresh"))
+    await rt.close()
