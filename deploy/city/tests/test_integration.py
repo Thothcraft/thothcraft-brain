@@ -24,6 +24,11 @@ class Tests(unittest.TestCase):
    self.assertIn('scriptevent thoth:decision',proc.stdin.getvalue())
    with self.assertRaises(urllib.error.HTTPError) as e:req("/decision","a"*48,{"id":"P2","decision":"approve"})
    self.assertEqual(e.exception.code,400)
+   with req("/rehearse","a"*48,{"player":"Guest","destination":2}) as r:self.assertEqual(r.status,202)
+   self.assertIn("scriptevent thoth:rehearse",proc.stdin.getvalue())
+   for bad in [{"player":"Guest\\nstop","destination":2},{"player":"Guest","destination":True},{"player":"Guest","destination":4}]:
+    with self.assertRaises(urllib.error.HTTPError) as e:req("/rehearse","a"*48,bad)
+    self.assertEqual(e.exception.code,400)
    with req("/address","a"*48,{"text":"Welcome to the city."}) as r:self.assertEqual(r.status,202)
   finally:srv.shutdown();srv.server_close()
  def test_installer_fresh_world_and_refusal(self):

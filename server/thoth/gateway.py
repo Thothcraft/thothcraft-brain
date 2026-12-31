@@ -10,7 +10,7 @@ from server.auth import get_current_user
 from .conversation import Turn
 from .persona import Persona
 from .runtime import current
-from . import voice
+from . import voice, companion
 
 router = APIRouter(prefix="/v1/thoth", tags=["thoth"])
 
@@ -36,6 +36,24 @@ def permission(scope):
 read = permission("thoth:read")
 chat = permission("thoth:chat")
 owner = permission(None)
+
+
+@router.post("/companion")
+async def workspace(body: companion.Client, response: Response, rt=owner):
+    response.headers["Cache-Control"] = "no-store"
+    if body.action == "timeline":
+        from server.db import SessionLocal
+        from server.v1.edge_timeline import timeline
+
+        def read_timeline():
+            from server.db import User
+            with SessionLocal() as db:
+                user = db.get(User, rt.owner)
+                if not user:
+                    raise HTTPException(403, "Owner required")
+                return timeline(response, minutes=120, end=None, user=user, db=db)
+        return await asyncio.to_thread(read_timeline)
+    return await companion.dispatch(rt, body)
 
 
 @router.get("/state")
@@ -268,7 +286,9 @@ async def google_start(rt=owner):
 async def google_code(body: GoogleCode, rt=owner):
     from . import google
     try:
-        email = await asyncio.to_thread(google.exchange, rt.store, body.code)
+        token = await asyncio.to_thread(google.exchange, body.code)
+        rt.store.put("google_token", token)
+        email = token["email"]
     except Exception as exc:
         raise HTTPException(400, f"Google sign-in failed: {type(exc).__name__}")
     rt.events.emit("integration.connected", service="google", account=email)

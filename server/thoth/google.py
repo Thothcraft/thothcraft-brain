@@ -32,7 +32,7 @@ def auth_url(state):
         "scope": SCOPE, "access_type": "offline", "prompt": "consent", "state": state})
 
 
-def exchange(store, code):
+def exchange(code):
     with httpx.Client(timeout=30) as client:
         r = client.post("https://oauth2.googleapis.com/token", data={
             "code": code, "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
@@ -43,8 +43,7 @@ def exchange(store, code):
                            headers={"Authorization": "Bearer " + token["access_token"]}).json()
     token["expires_at"] = time.time() + token.get("expires_in", 3600) - 60
     token["email"] = about.get("user", {}).get("emailAddress", "")
-    store.put("google_token", token)
-    return token["email"]
+    return token
 
 
 def account(store):
@@ -53,12 +52,10 @@ def account(store):
 
 
 class Drive:
-    def __init__(self, store):
-        self.store = store
-        token = store.get("google_token")
+    def __init__(self, token):
         if not token or not token.get("refresh_token"):
             raise NeedsGoogle()
-        self.token = token
+        self.token = dict(token)
         self.http = httpx.Client(timeout=120)
 
     def _auth(self):
@@ -67,11 +64,10 @@ class Drive:
                 "refresh_token": self.token["refresh_token"], "client_id": CLIENT_ID,
                 "client_secret": CLIENT_SECRET, "grant_type": "refresh_token"})
             if r.status_code in (400, 401):
-                self.store.put("google_token", {})
+                self.token = {}
                 raise NeedsGoogle()
             r.raise_for_status()
             self.token.update(r.json(), expires_at=time.time() + r.json().get("expires_in", 3600) - 60)
-            self.store.put("google_token", self.token)
         return {"Authorization": "Bearer " + self.token["access_token"]}
 
     def _call(self, method, url, **kw):

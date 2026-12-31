@@ -30,6 +30,23 @@ ASK_RULE = ("If you need something only the owner can provide (a credential, a l
             "'ASK: <question>'. Do not guess credentials and do not open dialogs.")
 
 TEMPLATES = {
+    "browser.brief": {
+        "title": "Save a research brief", "summary": "Summarize text explicitly shared by the Chrome companion.",
+        "params": {"title": "Brief title"},
+        "steps": [{"id": "capture", "kind": "brief.capture", "title": "Read shared page"},
+                  {"id": "summary", "kind": "brief.summary", "title": "Summarize locally", "needs": ["capture"]},
+                  {"id": "save", "kind": "brief.save", "title": "Save {title} in Research",
+                   "label": "{title}", "needs": ["summary"]}]},
+    "device.alerts": {
+        "title": "Set device alerts", "summary": "Mute or enable workspace alerts on the requesting device.",
+        "params": {"alerts": "on or off"},
+        "steps": [{"id": "alerts", "kind": "device.alerts", "title": "Turn alerts {alerts} on this device",
+                   "alerts": "{alerts}"}]},
+    "room.switch": {
+        "title": "Switch a Room1 appliance", "summary": "Switch an enrolled Zigbee endpoint on or off and verify.",
+        "params": {"endpoint": "Enrolled IEEE address and endpoint", "power": "on or off"},
+        "steps": [{"id": "power", "kind": "room.switch", "title": "Turn {endpoint} {power}",
+                   "endpoint": "{endpoint}", "power": "{power}"}]},
     "desktop.task": {
         "title": "Operate Ubuntu desktop", "summary": "Watch the local screen and use pointer/keyboard for an approved GUI task.",
         "params": {"goal": "Specific desktop task"},
@@ -322,6 +339,8 @@ class Engine:
         fields["updated"] = time.time()
         self.db.execute(f"UPDATE tasks SET {','.join(k + '=?' for k in fields)} WHERE id=?",
                         (*fields.values(), task_id))
+        if fields.get("status") in ("done", "cancelled"):
+            self.db.execute("DELETE FROM docs WHERE name=?", ("shared-page." + task_id,))
         self.rt.events.emit("task.updated", task_id, "brain", **{k: v for k, v in fields.items() if k != "updated"})
 
     def _set_step(self, task_id, step_id, **fields):
@@ -622,6 +641,12 @@ class Engine:
     # ---- step executors ----------------------------------------------------
     async def _run(self, task, step):
         spec, kind = step["spec"], step["kind"]
+        if kind.startswith("brief.") or kind == "device.alerts":
+            from .companion import companion_step
+            return await companion_step(self.rt, task, step)
+        if kind == "room.switch":
+            from .companion import switch
+            return await switch(spec)
         if kind == "desktop":
             from . import desktop
             goal = spec["goal"]
@@ -644,7 +669,28 @@ class Engine:
                 return {"status": "done", "verified": f"Google Drive connected as {email}", "output": email}
             return {"status": "waiting", "ask": "Connect Google Drive so I can continue",
                     "progress": "needs:google"}
-        return await asyncio.to_thread(getattr(self, "_" + kind.replace(".", "_")), spec, host)
+        method = getattr(self, "_" + kind.replace(".", "_"))
+        if kind.startswith(("drive.", "docs.", "sheets.")):
+            # Store owns a single event-loop SQLite connection. Only pass a
+            # snapshot to the worker and never overwrite a newer login.
+            token = self.rt.store.get("google_token")
+            loop = asyncio.get_running_loop()
+
+            def persist(updated):
+                if updated != token and self.rt.store.get("google_token") == token:
+                    self.rt.store.put("google_token", updated)
+
+            def execute():
+                drive = google.Drive(token)
+                try:
+                    return method(spec, host, drive)
+                finally:
+                    drive.http.close()
+                    if not loop.is_closed() and drive.token != token:
+                        loop.call_soon_threadsafe(persist, drive.token)
+
+            return await asyncio.to_thread(execute)
+        return await asyncio.to_thread(method, spec, host)
 
     async def _agent(self, task, step, host):
         notes = "\n".join(f"- {n['text']}" for n in task["notes"])
@@ -711,9 +757,8 @@ class Engine:
             return {"status": "failed", "output": f"`{spec['cmd']}` exited {rc}\n{out[-2500:]}"}
         return {"status": "done", "output": out[-2500:], "verified": f"`{spec['cmd']}` passed"}
 
-    def _drive_upload(self, spec, host):
+    def _drive_upload(self, spec, host, drive):
         data = host.read(spec["path"])
-        drive = google.Drive(self.rt.store)
         meta = drive.upload(os.path.basename(spec["path"]), data, parent=drive.folder(spec.get("folder")),
                             mime="text/markdown" if spec["path"].endswith(".md") else "application/octet-stream")
         remote = drive.meta(meta["id"])
@@ -732,8 +777,7 @@ class Engine:
             return {"status": "failed", "output": f"The city refused {pid}: {verdict.get('reason', 'no reason given')}"}
         return {"status": "done", "output": json.dumps(verdict), "verified": f"City enacted {pid} ({decision})"}
 
-    def _drive_download(self, spec, host):
-        drive = google.Drive(self.rt.store)
+    def _drive_download(self, spec, host, drive):
         files = drive.find(spec["query"])
         if not files:
             return {"status": "failed", "output": f"No Drive file matches '{spec['query']}'"}
@@ -754,9 +798,8 @@ class Engine:
         squash = lambda s: re.sub(r"\W+", " ", s).strip().lower()
         return squash(needle)[:160] in squash(haystack)
 
-    def _docs_create(self, spec, host):
+    def _docs_create(self, spec, host, drive):
         text = text_arg(host, spec["text"])
-        drive = google.Drive(self.rt.store)
         meta = drive.upload(spec["name"], text.encode(), mime="text/plain", parent=drive.folder(spec.get("folder")),
                             convert_to=google.DOC)
         back = drive.download(meta["id"], "text/plain").decode("utf-8-sig", errors="replace")
@@ -764,9 +807,8 @@ class Engine:
             return {"status": "failed", "output": "Doc was created but its text does not match"}
         return {"status": "done", "output": json.dumps(meta), "verified": f"Doc text verified: {meta.get('webViewLink')}"}
 
-    def _docs_update(self, spec, host):
+    def _docs_update(self, spec, host, drive):
         text = text_arg(host, spec["text"])
-        drive = google.Drive(self.rt.store)
         docs = [f for f in drive.find(spec["query"]) if f["mimeType"] == google.DOC]
         if not docs:
             return {"status": "failed", "output": f"No Google Doc named like '{spec['query']}'"}
@@ -783,9 +825,8 @@ class Engine:
     def _rows(value):
         return [r for r in csv.reader(io.StringIO(value.strip())) if any(c.strip() for c in r)]
 
-    def _sheets_create(self, spec, host):
+    def _sheets_create(self, spec, host, drive):
         rows = self._rows(text_arg(host, spec["csv"]))
-        drive = google.Drive(self.rt.store)
         buf = io.StringIO()
         csv.writer(buf).writerows(rows)
         meta = drive.upload(spec["name"], buf.getvalue().encode(), mime="text/csv",
@@ -795,9 +836,8 @@ class Engine:
             return {"status": "failed", "output": f"Sheet has {len(back)} rows, expected {len(rows)}"}
         return {"status": "done", "output": json.dumps(meta), "verified": f"{len(rows)} rows verified: {meta.get('webViewLink')}"}
 
-    def _sheets_update(self, spec, host):
+    def _sheets_update(self, spec, host, drive):
         rows = self._rows(text_arg(host, spec["csv"]))
-        drive = google.Drive(self.rt.store)
         sheets = [f for f in drive.find(spec["query"]) if f["mimeType"] == google.SHEET]
         if not sheets:
             return {"status": "failed", "output": f"No Google Sheet named like '{spec['query']}'"}
@@ -827,7 +867,7 @@ PLAN_SCHEMA = {"type": "object", "properties": {
 def plan(text):
     """Map a casual request onto a template graph with the local reasoning model."""
     from .inference import structured
-    catalog = {k: {"summary": v["summary"], "params": v["params"]} for k, v in TEMPLATES.items()}
+    catalog = {k: {"summary": v["summary"], "params": v["params"]} for k, v in TEMPLATES.items() if k not in ("browser.brief", "device.alerts")}
     result = structured(
         "Choose the single best task template for the owner's request and fill its params. "
         f"Use absolute paths under {HOME} (Desktop is {HOME}/Desktop). Prefer 'mark.upload' when the owner "
@@ -857,7 +897,8 @@ def to_mermaid(task):
     for name, members in groups.items():
         pad = "    "
         if multi:
-            lines.append(f'  subgraph {re.sub(r"\W", "_", name)}["{name}"]')
+            group_id = re.sub(r"\W", "_", name)
+            lines.append(f'  subgraph {group_id}["{name}"]')
         else:
             pad = "  "
         for s in members:
@@ -898,7 +939,7 @@ def plan_blocks(text):
         return {"mode": "reply", "reply": str(route.get("reply") or "")}
     if route.get("mode") != "task":
         raise HTTPException(422, "Could not plan that request")
-    catalog = {k: {"summary": v["summary"], "params": v["params"]} for k, v in TEMPLATES.items()}
+    catalog = {k: {"summary": v["summary"], "params": v["params"]} for k, v in TEMPLATES.items() if k not in ("browser.brief", "device.alerts")}
     result = {}
     for _ in range(2):
         result = structured(

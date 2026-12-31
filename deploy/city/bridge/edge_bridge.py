@@ -22,6 +22,15 @@ def address_command(data):
     text=data["text"]
     if not isinstance(text,str) or not 1<=len(text)<=400 or any(ord(c)<32 for c in text):raise ValueError("Invalid address")
     return "scriptevent thoth:address "+json.dumps({"text":text},ensure_ascii=True,separators=(",",":"))
+def rehearse_command(data):
+    if not isinstance(data, dict) or set(data) != {"player", "destination"}:
+        raise ValueError("Expected player and destination")
+    if not isinstance(data["player"], str) or not re.fullmatch(r"[A-Za-z0-9_. #()-]{1,32}", data["player"]):
+        raise ValueError("Invalid player")
+    if type(data["destination"]) is not int or not 0 <= data["destination"] < 4:
+        raise ValueError("Unknown destination")
+    return "scriptevent thoth:rehearse " + json.dumps(data, separators=(",", ":"))
+
 def task_command(data):
     if not isinstance(data,dict) or set(data)!={"text"}:raise ValueError("Expected text only")
     text=data["text"]
@@ -86,11 +95,15 @@ def handler(bridge):
                 try:bridge.submit("scriptevent thoth:status");self.reply(202,{"queued":True})
                 except Exception as e:self.reply(503,{"error":str(e)})
                 return
-            if self.path not in ("/decision","/address","/task","/announce"):self.reply(404,{"error":"not found"});return
+            if self.path not in ("/decision","/address","/task","/announce","/rehearse"):self.reply(404,{"error":"not found"});return
             try:
                 n=int(self.headers.get("Content-Length","0"))
                 if n<1 or n>4096:raise ValueError("Request body must be 1–4096 bytes")
                 data=json.loads(self.rfile.read(n))
+                if self.path == "/rehearse":
+                    bridge.submit(rehearse_command(data))
+                    self.reply(202, {"queued": True})
+                    return
                 if self.path=="/task":
                     bridge.submit(task_command(data));self.reply(202,{"queued":True});return
                 if self.path=="/announce":

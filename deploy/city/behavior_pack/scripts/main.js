@@ -13,7 +13,7 @@ function ready(){try{return objective("tc_city")?.getScore("Ready")===1}catch{re
 function load(){try{let b=world.getDynamicProperty(PROP+".active");if(typeof b!=="string")return null;let n=world.getDynamicProperty(PROP+"."+b+".n");if(typeof n!=="number"||n<1||n>50)throw new Error("invalid save page count");let json="";for(let i=0;i<n;i++){let p=world.getDynamicProperty(PROP+"."+b+"."+i);if(typeof p!=="string")throw new Error("missing save page");json+=p}let parsed=JSON.parse(json);if(parsed.schema!==1||!Array.isArray(parsed.citizens))throw new Error("unsupported state schema");bank=b;return parsed}catch(e){warn("restore failed; refusing to overwrite save: "+e);throw e}}
 function save(){if(!state)return;let data=JSON.stringify(state),b=bank==="A"?"B":"A",n=Math.ceil(data.length/12000);if(n>50)throw new Error("state exceeded page budget");for(let i=0;i<n;i++)world.setDynamicProperty(PROP+"."+b+"."+i,data.slice(i*12000,(i+1)*12000));world.setDynamicProperty(PROP+"."+b+".n",n);world.setDynamicProperty(PROP+".active",b);bank=b}
 function thothEntity(){try{return [...world.getDimension("overworld").getEntities({tags:["tc_governor"]})][0]??null}catch{return null}}
-function cityReport(){if(state){let r=report(state);r.status="ready";r.revision=state.day;r.avatars=living(state).filter(c=>c.avatar).length;
+function cityReport(){if(state){let r=report(state);r.rehearsal=state.rehearsal??null;r.status="ready";r.revision=state.day;r.avatars=living(state).filter(c=>c.avatar).length;
  let thoth=state.citizens.find(c=>c.id==="THOTH");r.thoth={task:state.thothTask??null,routine:thoth?routine(thoth,tick):null};
  let e=thothEntity();if(e)r.thoth.pos=[Math.round(e.location.x*10)/10,Math.round(e.location.y*10)/10,Math.round(e.location.z*10)/10];
  console.warn("[TC_REPORT]"+JSON.stringify(r));return r}console.warn("[TC_REPORT]"+JSON.stringify({status:"not-ready"}));return null}
@@ -57,9 +57,26 @@ function syncAvatars(){let dim=world.getDimension("overworld"),ps=players(),exis
   try{let e=dim.spawnEntity("minecraft:villager_v2",l);e.addTag(TAG);e.addTag("tc_governor");e.setDynamicProperty("tc.id","THOTH");e.nameTag=label(thoth);thoth.avatar=true;thoth.avatarId=e.id}catch(err){warn("governor materialization deferred: "+err)}
  }}
 }
+// Coordinates come from the same anchors used by visitors and the governor.
+const routes = [["South gate", anchors.guard], ["Guest house", guest],
+                ["Academy", anchors.researcher], ["Citadel", anchors.governor]];
+function rehearse() {
+ const r = state.rehearsal;
+ if (!r || r.status === "arrived") return;
+ const player = players().find(p => p.name.toLowerCase() === r.player.toLowerCase());
+ const [place, [x,z]] = routes[r.destination];
+ const status = !player ? "waiting" : near(player,x,z,10) ? "arrived" : "walking";
+ if (status !== r.status) {
+  r.status = status;
+  save();
+  cityReport();
+  if (status === "arrived") player.sendMessage("You reached the " + place + ". Look away, then read the time twice.");
+ }
+ if (status === "walking") player.onScreenDisplay.setActionBar(place + "   X " + x + "   Z " + z);
+}
 function heartbeat(){try{
  if(!init())return;
- visitSync();stocksSync();syncAvatars();
+ visitSync();stocksSync();syncAvatars();rehearse();
  tick+=100;state.elapsedTicks=tick;
  if(tick>=DAY){tick-=DAY;state.elapsedTicks=tick;advance(state);stocksSync();save();cityReport()}
  else save();
@@ -82,6 +99,16 @@ system.afterEvents.scriptEventReceive.subscribe(ev=>{
  if(ev.id==="thoth:status"){if(ev.sourceEntity?.typeId==="minecraft:player"&&state){let r=report(state);ev.sourceEntity.sendMessage("Day "+r.day+" | Population "+r.population+" | Food "+r.food+" | Treasury "+r.treasury+" | Knowledge "+r.knowledge)}else if(ev.sourceType===ScriptEventSource.Server)cityReport();return}
  if(ev.sourceType!==ScriptEventSource.Server){warn("Ignored unauthorized non-console policy event.");return}
  if(!state){cityReport();return}
+ if (ev.id === "thoth:rehearse") {
+  try {
+   const {player, destination} = JSON.parse(ev.message);
+   if (typeof player !== "string" || !/^[A-Za-z0-9_. #()-]{1,32}$/.test(player) ||
+       !Number.isInteger(destination) || !routes[destination]) throw new Error("Invalid route");
+   state.rehearsal = {player, destination, status:"queued"};
+   rehearse();
+  } catch (e) { warn("rehearsal: " + e) }
+  return;
+ }
  if(ev.id==="thoth:address"){try{let payload=JSON.parse(ev.message);if(typeof payload.text!=="string"||payload.text.length<1||payload.text.length>400||/[\x00-\x1f]/.test(payload.text))throw new Error("invalid address");state.governorAddress=payload.text;save();console.warn("[TC_ADDRESS]"+JSON.stringify({ok:true}));cityReport()}catch(e){warn("address: "+e)}return}
  if(ev.id==="thoth:task"){try{let p=JSON.parse(ev.message);if(typeof p.text!=="string"||p.text.length<1||p.text.length>120||/[\x00-\x1f]/.test(p.text))throw new Error("invalid task");state.thothTask=p.text;let e=thothEntity();if(e)e.nameTag=label(state.citizens.find(c=>c.id==="THOTH"));save();console.warn("[TC_TASK]"+JSON.stringify({ok:true}));cityReport()}catch(e){warn("task: "+e)}return}
  if(ev.id==="thoth:decision"){try{let p=JSON.parse(ev.message);if(!/^P[0-9]+$/.test(p.id)||!["approve","reject"].includes(p.decision))throw new Error("invalid policy decision");
